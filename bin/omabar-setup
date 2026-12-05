@@ -132,7 +132,7 @@ omabar_active() {
 
 # Omabar's bar engine is Omarchy's own bar with a glass body. Build it from the
 # Omarchy installed here so it matches this shell; fall back to the copy made
-# from Omarchy 4.5.0 if this Omarchy's bar has moved on from the edits.
+# from Omarchy 4.6.0 if this Omarchy's bar has moved on from the edits.
 build_engine() {
   local source_dir="$OMARCHY_PATH/shell/plugins/bar" staged stamp
   stamp="$(engine_stamp) built"
@@ -142,7 +142,7 @@ build_engine() {
     python3 "$PLUGIN_DIR/tools/omabar-patch.py" "$source_dir" "$staged" >/dev/null; then
     echo "Built the bar from your Omarchy ($(omarchy version 2>/dev/null || echo "version unknown"))"
   else
-    echo "omabar-setup: could not build the bar from $source_dir; using the copy built for Omarchy 4.5.0" >&2
+    echo "omabar-setup: could not build the bar from $source_dir; using the copy built for Omarchy 4.6.0" >&2
     cp "$PLUGIN_DIR/prebuilt/OmabarEngine.qml" "$PLUGIN_DIR/prebuilt/BarModel.js" "$staged/"
     stamp="$(engine_stamp) prebuilt"
   fi
@@ -158,7 +158,7 @@ engine_stamp() {
     "$PLUGIN_DIR/tools/omabar-patch.py" 2>/dev/null | sha256sum | cut -d' ' -f1
 }
 
-# The stamp also says whether the engine was built here or is the 4.5.0 copy,
+# The stamp also says whether the engine was built here or is the 4.6.0 copy,
 # used when the edits no longer fit. Either way it is the best there is for
 # this Omarchy until one of the two changes again.
 engine_current() {
@@ -170,7 +170,7 @@ engine_state() {
   if ! engine_current; then
     echo "out of date, run: omabar-setup --rebuild"
   elif grep -q ' prebuilt$' "$ENGINE_DIR/.built-from"; then
-    echo "the copy built for Omarchy 4.5.0 (Omabar's edits don't fit this Omarchy's bar, see patch check)"
+    echo "the copy built for Omarchy 4.6.0 (Omabar's edits don't fit this Omarchy's bar, see patch check)"
   else
     echo "built from this Omarchy"
   fi
