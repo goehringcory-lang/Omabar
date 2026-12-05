@@ -67,8 +67,17 @@ PATCHES = [
     ),
     (
         "reserve room for the gap",
-        "    exclusiveZone: thickness\n",
-        "    exclusiveZone: thickness + root.omabarGap - root.omabarTuck\n",
+        "    exclusiveZone: surfaceThickness\n",
+        "    exclusiveZone: Math.max(0, surfaceThickness - root.omabarTuck)\n",
+    ),
+    (
+        "the surface is the pill plus the float gap",
+        "    readonly property int thickness: root.thicknessFor(screen)\n",
+        """    // Omabar: the surface holds the pill and the gap it floats off the edge
+    // by; stripThickness is the pill itself.
+    readonly property int stripThickness: root.thicknessFor(screen)
+    readonly property int thickness: stripThickness + root.omabarGap
+""",
     ),
     (
         "float the strip off the edge",
@@ -77,10 +86,10 @@ PATCHES = [
       width: root.vertical ? barWindow.thickness : parent.width
       height: root.vertical ? parent.height : barWindow.thickness
 """,
-        """      x: root.vertical ? (root.position === "right" ? parent.width - barWindow.thickness - root.omabarGap : root.omabarGap) : root.omabarInset
-      y: root.vertical ? root.omabarInset : (root.position === "bottom" ? parent.height - barWindow.thickness - root.omabarGap : root.omabarGap)
-      width: root.vertical ? barWindow.thickness : Math.max(0, parent.width - root.omabarInset * 2)
-      height: root.vertical ? Math.max(0, parent.height - root.omabarInset * 2) : barWindow.thickness
+        """      x: root.vertical ? (root.position === "right" ? parent.width - barWindow.stripThickness - root.omabarGap : root.omabarGap) : root.omabarInset
+      y: root.vertical ? root.omabarInset : (root.position === "bottom" ? parent.height - barWindow.stripThickness - root.omabarGap : root.omabarGap)
+      width: root.vertical ? barWindow.stripThickness : Math.max(0, parent.width - root.omabarInset * 2)
+      height: root.vertical ? Math.max(0, parent.height - root.omabarInset * 2) : barWindow.stripThickness
 """,
     ),
     (
