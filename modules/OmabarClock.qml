@@ -9,6 +9,8 @@
 //   showDate   - the date as quiet text beside the tiles (default true)
 //   weekStart  - "sunday" or "monday" for the calendar's first column
 //                (default: what your system's region uses)
+//   tiles      - "glass" for soft see-through tiles that blend into the bar
+//                (default), or "solid" for the older dark tiles
 //   showMoon   - a small disc after the date showing tonight's moon phase
 //                (default false: the moon now sits beside the weather)
 //   hemisphere - "north" or "south": which side the waxing moon is lit on
@@ -32,6 +34,7 @@ Item {
 
   readonly property bool twelveHour: setting("twelveHour", true) !== false
   readonly property bool showDate: setting("showDate", true) !== false
+  readonly property bool solidTiles: String(setting("tiles", "glass")).toLowerCase() === "solid"
   readonly property bool showMoon: setting("showMoon", false) === true
   readonly property bool southern: String(setting("hemisphere", "north")).toLowerCase() === "south"
   readonly property bool vertical: bar ? bar.vertical : false
@@ -89,6 +92,8 @@ Item {
     tileHeight: root.tileHeight
     accent: root.accent
     base: root.base
+    ink: root.ink
+    solid: root.solidTiles
     fontName: root.fontName
   }
 
