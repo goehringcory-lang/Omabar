@@ -2,6 +2,10 @@
 // sits on its own tile in the accent color; when it changes, the top flap
 // falls to show the new one, left to right in a short cascade. ":" draws a
 // colon and " " a gap. Used by the Omabar clock and the world clock.
+//
+// The tiles are frosted glass by default: a faint wash of the text color with
+// a hairline edge, so they sit in the bar's glass instead of on top of it.
+// Set `solid` for the older dark, opaque tiles.
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
@@ -13,14 +17,21 @@ Item {
   property int tileHeight: 22
   property color accent: Commons.Color.accent
   property color base: Commons.Color.background
+  property color ink: Commons.Color.foreground
+  property bool solid: false
   property string fontName: "monospace"
   property int stagger: 70
 
   readonly property var slots: text.split("")
   readonly property int tileWidth: Math.round(tileHeight * 0.68)
   readonly property int tileRadius: Math.max(2, Math.round(tileHeight * 0.12))
-  // A recess a shade darker than what it sits on, so the tiles read as hardware.
-  readonly property color tileFace: Qt.rgba(base.r * 0.55, base.g * 0.55, base.b * 0.55, 1)
+  // Solid: a recess a shade darker than what it sits on, like hardware.
+  // Glass: a thin wash of the text color that lets the bar show through.
+  readonly property color tileFace: solid
+    ? Qt.rgba(base.r * 0.55, base.g * 0.55, base.b * 0.55, 1)
+    : Qt.rgba(ink.r, ink.g, ink.b, 0.075)
+  readonly property color tileEdge: solid ? "transparent" : Qt.rgba(ink.r, ink.g, ink.b, 0.09)
+  readonly property color hingeColor: solid ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(base.r, base.g, base.b, 0.32)
 
   implicitWidth: board.implicitWidth
   implicitHeight: tileHeight
@@ -53,7 +64,7 @@ Item {
             Rectangle {
               width: Math.max(3, Math.round(root.tileHeight * 0.12)); height: width; radius: width / 2
               color: root.accent
-              opacity: 0.9
+              opacity: root.solid ? 0.9 : 0.75
             }
           }
         }
@@ -74,41 +85,56 @@ Item {
     property bool upper: true
     property string text: " "
     property real shade: 0
+    // How much of this half a moving flap is covering, from the hinge out.
+    // That part isn't drawn: glass tiles are see-through, so anything left
+    // underneath a moving flap would show as a second, ghost character.
+    property real cover: 0
     width: root.tileWidth
     height: root.tileHeight / 2
-    clip: true
 
-    Rectangle {
+    Item {
+      id: pane
+      readonly property real hidden: halfItem.height * Math.max(0, Math.min(1, halfItem.cover))
+      y: halfItem.upper ? 0 : hidden
       width: parent.width
-      height: root.tileHeight
-      y: halfItem.upper ? 0 : -root.tileHeight / 2
-      radius: root.tileRadius
-      color: root.tileFace
-      // Light from above: the top flap a touch brighter than the bottom.
+      height: halfItem.height - hidden
+      clip: true
+
       Rectangle {
-        anchors.fill: parent
-        radius: parent.radius
-        gradient: Gradient {
-          GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, 0.10) }
-          GradientStop { position: 0.5; color: Qt.rgba(1, 1, 1, 0.03) }
-          GradientStop { position: 0.5001; color: Qt.rgba(0, 0, 0, 0.10) }
-          GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.04) }
+        width: parent.width
+        height: root.tileHeight
+        y: halfItem.upper ? 0 : -root.tileHeight / 2 - pane.y
+        radius: root.tileRadius
+        color: root.tileFace
+        border.width: root.solid ? 0 : 1
+        border.color: root.tileEdge
+        // Light from above: the top flap a touch brighter than the bottom.
+        Rectangle {
+          anchors.fill: parent
+          radius: parent.radius
+          gradient: Gradient {
+            GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, root.solid ? 0.10 : 0.05) }
+            GradientStop { position: 0.5; color: Qt.rgba(1, 1, 1, root.solid ? 0.03 : 0.015) }
+            GradientStop { position: 0.5001; color: Qt.rgba(0, 0, 0, root.solid ? 0.10 : 0.0) }
+            GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, root.solid ? 0.04 : 0.0) }
+          }
+        }
+        Text {
+          anchors.centerIn: parent
+          text: halfItem.text
+          color: root.accent
+          font.family: root.fontName
+          font.pixelSize: Math.round(root.tileHeight * 0.74)
+          font.weight: root.solid ? Font.Bold : Font.DemiBold
+        }
+        // Darkens a flap as it turns away from the light.
+        Rectangle {
+          anchors.fill: parent
+          radius: parent.radius
+          color: "black"
+          opacity: halfItem.shade * (root.solid ? 1 : 0.6)
         }
       }
-      Text {
-        anchors.centerIn: parent
-        text: halfItem.text
-        color: root.accent
-        font.family: root.fontName
-        font.pixelSize: Math.round(root.tileHeight * 0.74)
-        font.weight: Font.Bold
-      }
-    }
-    // Darkens a flap as it turns away from the light.
-    Rectangle {
-      anchors.fill: parent
-      color: "black"
-      opacity: halfItem.shade
     }
   }
 
@@ -146,8 +172,8 @@ Item {
     readonly property real half: height / 2
 
     // Still halves: the new top, and the old bottom until the flip lands.
-    Half { upper: true; text: flap.shownTop }
-    Half { upper: false; y: flap.half; text: flap.shownBottom }
+    Half { upper: true; text: flap.shownTop; cover: flip.running ? fallScale.yScale : 0 }
+    Half { upper: false; y: flap.half; text: flap.shownBottom; cover: flip.running ? riseScale.yScale : 0 }
 
     // The old top flap falls away…
     Half {
@@ -172,7 +198,7 @@ Item {
       width: parent.width
       height: 1
       y: Math.round(flap.half)
-      color: Qt.rgba(0, 0, 0, 0.55)
+      color: root.hingeColor
     }
 
     SequentialAnimation {
