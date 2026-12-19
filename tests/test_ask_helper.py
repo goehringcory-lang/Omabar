@@ -1,225 +1,266 @@
-"""Checks for bin/omabar-ask with stand-in desktop commands. From the
+"""Checks for bin/omabar-ask with stand-in agents and voices. From the
 repository root:
 
     python3 -m unittest discover -s tests
 """
+import http.server
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 
 HELPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "omabar-ask")
 
-DEFAULT_MONITORS = [
-    {"name": "eDP-1", "focused": True, "x": 0, "y": 0, "width": 1920, "height": 1080,
-     "scale": 1.0, "transform": 0, "reserved": [0, 46, 0, 0]},
-]
+# A stand-in `claude`: logs how it was called and streams a canned answer.
+FAKE_CLAUDE = r'''#!/usr/bin/env python3
+import json, os, sys, time
+stub = os.environ["STUB"]
+with open(os.path.join(stub, "claude.log"), "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.getcwd()}) + "\n")
+if os.path.exists(os.path.join(stub, "claude_fails")):
+    print(json.dumps({"type": "result", "is_error": True, "result": "Not logged in · Please run /login", "session_id": "s-1"}))
+    sys.exit(1)
+def out(obj):
+    print(json.dumps(obj), flush=True)
+out({"type": "system", "subtype": "init", "session_id": "s-1"})
+for piece in ["It is ", "sunny. ", "Take a hat."]:
+    out({"type": "stream_event", "session_id": "s-1", "parent_tool_use_id": None,
+         "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": piece}}})
+    if os.path.exists(os.path.join(stub, "claude_slow")):
+        time.sleep(30)
+out({"type": "result", "subtype": "success", "is_error": False, "result": "It is sunny. Take a hat.", "session_id": "s-1"})
+'''
 
 STUBS = {
-    "omarchy-launch-webapp": (
-        'echo "webapp $*" >> "$STUB/log"\n'
-        'if [[ -f "$STUB/after_clients.json" ]]; then cp "$STUB/after_clients.json" "$STUB/clients.json"; fi\n'
-        'if [[ -f "$STUB/after_active.json" ]]; then cp "$STUB/after_active.json" "$STUB/active.json"; fi\n'
-    ),
-    "omarchy-launch-browser": 'echo "browser $*" >> "$STUB/log"\n',
-    "hyprctl": (
-        'if [[ $1 == "clients" && $2 == "-j" ]]; then\n'
-        '  cat "$STUB/clients.json" 2>/dev/null || echo "[]"\n'
-        'elif [[ $1 == "activewindow" && $2 == "-j" ]]; then\n'
-        '  cat "$STUB/active.json" 2>/dev/null || echo "{}"\n'
-        'elif [[ $1 == "activeworkspace" && $2 == "-j" ]]; then\n'
-        '  cat "$STUB/workspace.json" 2>/dev/null || echo \'{"id":1}\'\n'
-        'elif [[ $1 == "monitors" && $2 == "-j" ]]; then\n'
-        '  cat "$STUB/monitors.json" 2>/dev/null || echo "[]"\n'
-        'elif [[ $1 == "dispatch" ]]; then\n'
-        '  shift\n'
-        '  echo "hyprctl dispatch $*" >> "$STUB/log"\n'
-        'fi\n'
-    ),
-    "wtype": 'echo "wtype $*" >> "$STUB/log"\n',
-    "wl-copy": (
-        'if [[ $1 == --type ]]; then echo "copy-$2 $(cat)"; else echo "copy $(cat)"; fi >> "$STUB/log"\n'
-    ),
-    "wl-paste": (
-        'if [[ $1 == --list-types ]]; then cat "$STUB/types" 2>/dev/null || echo text/plain\n'
-        'else cat "$STUB/clip" 2>/dev/null || printf "old clip"; fi\n'
-    ),
-    "pactl": (
-        'if [[ $1 == "list" && $2 == "sink-inputs" ]]; then\n'
-        '  cat "$STUB/sink_inputs" 2>/dev/null || true\n'
-        'else\n'
-        '  echo "pactl $*" >> "$STUB/log"\n'
-        'fi\n'
-    ),
-    "omarchy-notification-send": 'echo "notify $*" >> "$STUB/log"\n',
+    "claude": FAKE_CLAUDE,
+    "piper": '#!/bin/bash\necho "piper $* <<$(cat)>>" >> "$STUB/voice.log"\nwhile [[ $# -gt 0 ]]; do [[ $1 == -f ]] && : > "$2"; shift; done\n',
+    "pw-play": '#!/bin/bash\necho "play" >> "$STUB/voice.log"\n[[ -f "$STUB/play_slow" ]] && sleep 30\nexit 0\n',
+    "espeak-ng": '#!/bin/bash\necho "espeak <<$(cat)>>" >> "$STUB/voice.log"\n',
 }
 
 
-@unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+class GeminiHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append({"key": self.headers.get("x-goog-api-key"), "body": body, "path": self.path})
+        if self.headers.get("x-goog-api-key") != "good-key":
+            payload = json.dumps({"error": {"message": "API key not valid. Please pass a valid API key."}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for piece in ["Hello ", "from Gemini."]:
+            chunk = {"candidates": [{"content": {"role": "model", "parts": [{"text": piece}]}}]}
+            self.wfile.write(("data: " + json.dumps(chunk) + "\r\n\r\n").encode())
+
+    def log_message(self, *args):
+        pass
+
+
 class AskHelperTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.bindir = os.path.join(self.dir, "bin")
-        os.mkdir(self.bindir)
-        for name, body in STUBS.items():
-            self.write_stub(name, body)
-        self.write_json("monitors.json", DEFAULT_MONITORS)
-        self.write_json("clients.json", [])
-        self.write_json("active.json", {})
-        self.write_json("workspace.json", {"id": 1})
-        self.env = dict(os.environ, STUB=self.dir, OMABAR_ASK_WAIT_TICKS="3",
-                        PATH=self.bindir + ":" + os.environ["PATH"])
+        self.tmp = tempfile.mkdtemp(prefix="omabar-ask-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        os.makedirs(os.path.join(self.tmp, "run"), mode=0o700)
+        self.env = {
+            "PATH": self.bin + os.pathsep + os.path.dirname(sys.executable) + ":/usr/bin:/bin",
+            "HOME": self.tmp,
+            "STUB": self.tmp,
+            "XDG_CONFIG_HOME": os.path.join(self.tmp, "config"),
+            "XDG_DATA_HOME": os.path.join(self.tmp, "data"),
+            "XDG_RUNTIME_DIR": os.path.join(self.tmp, "run"),
+        }
 
-    def tearDown(self):
-        shutil.rmtree(self.dir)
+    def stub(self, *names):
+        for name in names:
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as handle:
+                handle.write(STUBS[name])
+            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
 
-    def write_stub(self, name, body):
-        path = os.path.join(self.bindir, name)
-        with open(path, "w") as f:
-            f.write("#!/bin/bash\n" + body)
-        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+    def voice(self):
+        self.stub("piper", "pw-play")
+        voices = os.path.join(self.tmp, "data", "omabar", "voices")
+        os.makedirs(voices)
+        open(os.path.join(voices, "en_US-test.onnx"), "w").close()
 
-    def write(self, name, text):
-        with open(os.path.join(self.dir, name), "w") as f:
-            f.write(text)
+    def configure(self, **values):
+        path = os.path.join(self.tmp, "config", "omabar")
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "agent.json"), "w") as handle:
+            json.dump(values, handle)
 
-    def write_json(self, name, data):
-        self.write(name, json.dumps(data))
+    def run_helper(self, *args, **extra):
+        return subprocess.run([sys.executable, HELPER] + list(args), env=dict(self.env, **extra),
+                              capture_output=True, text=True, timeout=30)
 
-    def log_lines(self):
-        path = os.path.join(self.dir, "log")
-        if not os.path.exists(path):
-            return []
-        with open(path) as f:
-            return f.read().splitlines()
+    def events(self, result):
+        return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
-    def run_ask(self, *args):
-        subprocess.run([HELPER, *args], env=self.env, check=True, timeout=30)
-        return self.log_lines()
+    def read(self, name):
+        try:
+            with open(os.path.join(self.tmp, name)) as handle:
+                return handle.read()
+        except OSError:
+            return ""
 
-    def test_launches_floats_docks_and_sends_to_gemini_agent(self):
-        win = {"address": "0xagent1", "class": "chrome-gemini.google.com__agent-Default",
-               "initialClass": "chrome-gemini.google.com__agent-Default",
-               "title": "Gemini", "workspace": {"id": 1}, "floating": False}
-        self.write_json("after_clients.json", [win])
-        self.write_json("after_active.json", win)
+    def claude_calls(self):
+        return [json.loads(line) for line in self.read("claude.log").splitlines()]
 
-        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
-                           "Gemini", "Gemini Agent", "summarize my inbox", "0", "460", "640", "on", "top")
-        self.assertEqual(log, [
-            "webapp https://gemini.google.com/agent",
-            "hyprctl dispatch setfloating address:0xagent1",
-            "hyprctl dispatch resizewindowpixel exact 460 640,address:0xagent1",
-            "hyprctl dispatch movewindowpixel exact 730 58,address:0xagent1",
-            "hyprctl dispatch focuswindow address:0xagent1",
-            "hyprctl dispatch alterzorder top,address:0xagent1",
-            "copy summarize my inbox",
-            "wtype -M ctrl -k v -m ctrl",
-            "wtype -k Return",
-            "copy old clip",
-        ])
+    def gemini(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GeminiHandler)
+        server.seen = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:%d/v1beta/models/{model}:streamGenerateContent?alt=sse" % server.server_address[1]
+        return server, url
 
-    def test_positions_correctly_on_hidpi_and_bottom_bar(self):
-        self.write_json("monitors.json", [
-            {"name": "DP-1", "focused": True, "x": 1920, "y": 0, "width": 3840, "height": 2160,
-             "scale": 2.0, "transform": 0, "reserved": [0, 0, 0, 48]},
-        ])
-        win = {"address": "0xduet1", "class": "brave-claude.ai__duet-Default",
-               "initialClass": "brave-claude.ai__duet-Default",
-               "title": "Claude", "workspace": {"id": 1}, "floating": False}
-        self.write_json("after_clients.json", [win])
-        self.write_json("after_active.json", win)
+    # ── Claude through Claude Code ───────────────────────────────────────
+    def test_claude_streams_the_answer_and_never_opens_a_browser(self):
+        self.stub("claude")
+        result = self.run_helper("ask", "--agent", "claude", "--", "what's the weather?")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = self.events(result)
+        self.assertEqual("".join(e["text"] for e in events if e["t"] == "delta"), "It is sunny. Take a hat.")
+        self.assertEqual(events[-1]["t"], "done")
+        call = self.claude_calls()[0]
+        self.assertEqual(call["stdin"], "what's the weather?")
+        self.assertIn("-p", call["argv"])
+        self.assertIn("stream-json", call["argv"])
+        self.assertNotIn("--resume", call["argv"])
+        # It runs in a folder of its own, not in a project.
+        self.assertTrue(call["cwd"].startswith(os.path.join(self.tmp, "run")))
 
-        log = self.run_ask("open", "https://claude.ai/duet", "claude.ai__duet",
-                           "Claude", "Claude Duet", "460", "640", "on", "bottom")
-        # Logical size: 1920x1080 at x=1920 -> x = 1920 + (1920-460)/2 = 2650,
-        # y = 0 + 1080 - 48 - 640 - 12 = 380.
-        self.assertIn("hyprctl dispatch resizewindowpixel exact 460 640,address:0xduet1", log)
-        self.assertIn("hyprctl dispatch movewindowpixel exact 2650 380,address:0xduet1", log)
-        self.assertFalse(any(line.startswith("wtype") for line in log))
+    def test_follow_up_continues_the_same_conversation_until_reset(self):
+        self.stub("claude")
+        self.run_helper("ask", "--agent", "claude", "--", "first")
+        self.run_helper("ask", "--agent", "claude", "--", "second")
+        self.run_helper("reset")
+        self.run_helper("ask", "--agent", "claude", "--", "third")
+        calls = self.claude_calls()
+        self.assertNotIn("--resume", calls[0]["argv"])
+        self.assertEqual(calls[1]["argv"][calls[1]["argv"].index("--resume") + 1], "s-1")
+        self.assertNotIn("--resume", calls[2]["argv"])
 
-    def test_reuses_existing_floating_window_on_same_workspace(self):
-        win = {"address": "0xagent2", "class": "chrome-gemini.google.com__agent-Default",
-               "initialClass": "chrome-gemini.google.com__agent-Default",
-               "title": "Gemini", "workspace": {"id": 1}, "floating": True}
-        self.write_json("clients.json", [win])
-        self.write_json("active.json", win)
+    def test_sign_in_failure_asks_for_setup(self):
+        self.stub("claude")
+        open(os.path.join(self.tmp, "claude_fails"), "w").close()
+        result = self.run_helper("ask", "--agent", "claude", "--", "hello")
+        self.assertEqual(result.returncode, 2)
+        event = self.events(result)[-1]
+        self.assertEqual(event["t"], "error")
+        self.assertIn("Not logged in", event["text"])
+        self.assertTrue(event["setup"])
 
-        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
-                           "Gemini", "Gemini Agent", "follow up", "0", "460", "640", "on", "top")
-        self.assertFalse(any(line.startswith("webapp ") for line in log))
-        self.assertEqual(log[:2], [
-            "hyprctl dispatch focuswindow address:0xagent2",
-            "hyprctl dispatch alterzorder top,address:0xagent2",
-        ])
-        self.assertIn("copy follow up", log)
-        self.assertIn("wtype -k Return", log)
+    def test_no_agent_set_up_says_so(self):
+        result = self.run_helper("ask", "--agent", "claude", "--", "hello")
+        event = self.events(result)[-1]
+        self.assertEqual((event["t"], event["setup"]), ("error", True))
+        status = json.loads(self.run_helper("status").stdout)
+        self.assertFalse(status["agents"]["claude"]["ready"])
+        self.assertFalse(status["agents"]["gemini"]["ready"])
+        self.assertEqual(status["voice"], "")
 
-    def test_pulls_existing_window_from_another_workspace_under_bar(self):
-        win = {"address": "0xagent3", "class": "chrome-claude.ai__duet-Default",
-               "initialClass": "chrome-claude.ai__duet-Default",
-               "title": "Claude", "workspace": {"id": 3}, "floating": True}
-        self.write_json("clients.json", [win])
-        self.write_json("active.json", win)
-        self.write_json("workspace.json", {"id": 2})
+    # ── voice ────────────────────────────────────────────────────────────
+    def test_voice_chat_reads_the_answer_aloud(self):
+        self.stub("claude")
+        self.voice()
+        result = self.run_helper("ask", "--agent", "claude", "--voice", "--", "weather?")
+        events = self.events(result)
+        self.assertIn("done", [e["t"] for e in events])
+        self.assertIn({"t": "speak", "on": True}, events)
+        self.assertEqual(events[-1], {"t": "speak", "on": False})
+        log = self.read("voice.log")
+        spoken = " ".join(part.split(">>")[0] for part in log.split("<<")[1:])
+        self.assertEqual(" ".join(spoken.split()), "It is sunny. Take a hat.")
+        self.assertIn("play", log)
+        self.assertIn("en_US-test.onnx", log)
+        # The agent is told it is being read aloud.
+        prompt = self.claude_calls()[0]["argv"]
+        self.assertIn("read aloud", prompt[prompt.index("--system-prompt") + 1])
 
-        log = self.run_ask("open", "https://claude.ai/duet", "claude.ai__duet",
-                           "Claude", "Claude Duet", "460", "640", "on", "top")
-        self.assertFalse(any(line.startswith("webapp ") for line in log))
-        self.assertEqual(log[0], "hyprctl dispatch movetoworkspacesilent 2,address:0xagent3")
-        self.assertIn("hyprctl dispatch movewindowpixel exact 730 58,address:0xagent3", log)
+    def test_voice_off_says_nothing(self):
+        self.stub("claude")
+        self.voice()
+        result = self.run_helper("ask", "--agent", "claude", "--", "weather?")
+        self.assertNotIn("speak", [e["t"] for e in self.events(result)])
+        self.assertEqual(self.read("voice.log"), "")
 
-    def test_never_types_into_another_window(self):
-        win = {"address": "0xagent4", "class": "chrome-gemini.google.com__agent-Default",
-               "initialClass": "chrome-gemini.google.com__agent-Default",
-               "title": "Gemini", "workspace": {"id": 1}, "floating": True}
-        self.write_json("clients.json", [win])
-        # User switched away to a regular browser tab that also has "Gemini" in its title.
-        self.write_json("active.json", {"address": "0xother", "title": "Gemini Docs - Brave"})
+    def test_falls_back_to_espeak_and_strips_markdown(self):
+        self.stub("espeak-ng")
+        result = self.run_helper("speak", "**Bold** point: see [the docs](https://example.com) and `code`.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("espeak <<Bold point: see the docs and code.>>", self.read("voice.log"))
+        self.assertEqual(json.loads(self.run_helper("status").stdout)["voice"], "espeak-ng")
 
-        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
-                           "Gemini", "Gemini Agent", "keep safe", "0", "460", "640", "on", "top")
-        self.assertFalse(any(line.startswith("wtype") for line in log))
-        self.assertIn("copy keep safe", log)
-        self.assertTrue(any(line.startswith("notify ") for line in log))
+    def test_hush_stops_the_voice_but_not_the_answer(self):
+        self.stub("claude")
+        self.voice()
+        open(os.path.join(self.tmp, "play_slow"), "w").close()
+        proc = subprocess.Popen([sys.executable, HELPER, "ask", "--agent", "claude", "--voice", "--", "weather?"],
+                                env=self.env, stdout=subprocess.PIPE, text=True)
+        deadline = time.time() + 15
+        while "play" not in self.read("voice.log") and time.time() < deadline:
+            time.sleep(0.05)
+        self.run_helper("hush")
+        out, _ = proc.communicate(timeout=10)
+        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual("".join(e["text"] for e in events if e["t"] == "delta"), "It is sunny. Take a hat.")
+        self.assertEqual(events[-1], {"t": "speak", "on": False})
 
-    def test_falls_back_to_browser_without_floating_it(self):
-        os.remove(os.path.join(self.bindir, "omarchy-launch-webapp"))
-        # Prevent finding any real omarchy-launch-webapp on the host PATH.
-        self.write_stub("omarchy-launch-webapp", "exit 1\n")
-        self.write_json("active.json", {"address": "0xbrowser", "title": "Google Gemini - Firefox"})
+    def test_stopping_ends_the_agent_and_keeps_what_was_said(self):
+        self.stub("claude")
+        open(os.path.join(self.tmp, "claude_slow"), "w").close()
+        proc = subprocess.Popen([sys.executable, HELPER, "ask", "--agent", "claude", "--", "weather?"],
+                                env=self.env, stdout=subprocess.PIPE, text=True)
+        self.assertEqual(json.loads(proc.stdout.readline())["text"], "It is ")
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+        proc.stdout.close()
+        saved = json.loads(self.read("run/omabar-ask/claude.json"))
+        self.assertEqual([t["text"] for t in saved["turns"]], ["weather?", "It is "])
+        self.assertEqual(saved["claude_session"], "s-1")
 
-        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
-                           "Gemini", "Gemini Agent", "hello browser", "0", "460", "640", "on", "top")
-        self.assertIn("browser https://gemini.google.com/agent", log)
-        self.assertFalse(any("setfloating" in line for line in log))
-        self.assertIn("copy hello browser", log)
-        self.assertIn("wtype -k Return", log)
+    # ── Gemini ───────────────────────────────────────────────────────────
+    def test_gemini_streams_and_sends_the_history(self):
+        server, url = self.gemini()
+        self.configure(gemini_key="good-key")
+        first = self.run_helper("ask", "--agent", "gemini", "--", "hi", OMABAR_GEMINI_URL=url)
+        self.assertEqual("".join(e["text"] for e in self.events(first) if e["t"] == "delta"), "Hello from Gemini.")
+        self.run_helper("ask", "--agent", "gemini", "--", "and again", OMABAR_GEMINI_URL=url)
+        contents = server.seen[1]["body"]["contents"]
+        self.assertEqual([(c["role"], c["parts"][0]["text"]) for c in contents],
+                         [("user", "hi"), ("model", "Hello from Gemini."), ("user", "and again")])
+        self.assertIn("gemini-3.8-flash", server.seen[0]["path"])
+        self.assertTrue(json.loads(self.run_helper("status").stdout)["agents"]["gemini"]["ready"])
 
-    def test_audio_mutes_and_unmutes_only_matching_agent_stream(self):
-        self.write("sink_inputs", (
-            "Sink Input #41\n"
-            "\tProperties:\n"
-            "\t\tmedia.name = \"Spotify\"\n"
-            "Sink Input #42\n"
-            "\tProperties:\n"
-            "\t\tmedia.name = \"Google Gemini\"\n"
-            "Sink Input #43\n"
-            "\tProperties:\n"
-            "\t\tmedia.name = \"Claude Duet\"\n"
-        ))
+    def test_gemini_bad_key_asks_for_setup(self):
+        _, url = self.gemini()
+        self.configure(gemini_key="wrong")
+        event = self.events(self.run_helper("ask", "--agent", "gemini", "--", "hi", OMABAR_GEMINI_URL=url))[-1]
+        self.assertEqual(event["t"], "error")
+        self.assertTrue(event["setup"])
+        self.assertIn("API key not valid", event["text"])
 
-        log_off = self.run_ask("audio", "Gemini", "off")
-        self.assertEqual(log_off, ["pactl set-sink-input-mute 42 1"])
-
-        log_on = self.run_ask("audio", "Gemini", "on")
-        self.assertEqual(log_on, [
-            "pactl set-sink-input-mute 42 1",
-            "pactl set-sink-input-mute 42 0",
-        ])
+    def test_conversation_file_is_private(self):
+        self.stub("claude")
+        self.run_helper("ask", "--agent", "claude", "--", "secret plans")
+        mode = os.stat(os.path.join(self.tmp, "run", "omabar-ask", "claude.json")).st_mode
+        self.assertEqual(stat.S_IMODE(mode), 0o600)
 
 
 if __name__ == "__main__":

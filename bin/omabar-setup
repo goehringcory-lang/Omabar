@@ -267,6 +267,7 @@ doctor() {
   echo "manifest version: $(jq -r '.version // "?"' "$PLUGIN_DIR/manifest.json" 2>&1 || true)"
   echo "spotify: $("$PLUGIN_DIR/bin/omabar-spotify" status 2>&1 | head -c 300 || true)"
   echo "calendar: $("$PLUGIN_DIR/bin/omabar-gcal" status 2>&1 | head -c 300 || true)"
+  echo "agent: $("$PLUGIN_DIR/bin/omabar-ask" status 2>&1 | head -c 300 || true)"
   echo "mail: $("$PLUGIN_DIR/bin/omabar-mail-unread" 2>&1 | head -c 300 || true)"
   echo "keep: $("$PLUGIN_DIR/bin/omabar-keep" status 2>&1 | head -c 300 || true)"
   printf 'secret-tool: %s\n' "$(command -v secret-tool || echo 'missing (sudo pacman -S --needed libsecret gnome-keyring)')"

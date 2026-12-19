@@ -1,344 +1,747 @@
-#!/bin/bash
-# Opens and talks to Gemini Agent or Claude Duet for the bar's agent box
-# (modules/OmabarAsk.qml).
-#
-#   omabar-ask send  <url> <class-match> <title> <name> <question> [settle-ms] [width] [height] [voice] [bar-pos]
-#   omabar-ask open  <url> <class-match> <title> <name> [width] [height] [voice] [bar-pos]
-#   omabar-ask audio <title> <on|off>
-#
-# Launches <url> (https://gemini.google.com/agent or https://claude.ai/duet)
-# as a compact floating webapp window positioned under the bar via
-# omarchy-launch-webapp (using your existing signed-in browser profile), or
-# reuses the agent's already-open webapp window without creating duplicates.
-#
-# In "send" mode, once the agent window is focused and ready, the prompt is
-# pasted into its input box and Enter is pressed while preserving your
-# clipboard. Keys are never sent to another window; if you switch away or the
-# page doesn't come up in time, the prompt is copied to your clipboard with a
-# notice.
-#
-# Voice mode ("on" or "off") unmutes or mutes matching browser audio streams
-# for the agent via pactl so the webpage's native voice output can be toggled
-# straight from the bar.
+#!/usr/bin/env python3
+"""The bar's agent box (modules/OmabarAsk.qml): asks Claude or Gemini and
+streams the answer back to the drop-down, reading it aloud when voice chat
+is on. Nothing opens in a browser.
 
-action=$1
-shift || true
+    omabar-ask ask [--agent claude|gemini] [--voice] -- <question>
+    omabar-ask reset            forget the conversation
+    omabar-ask hush             stop reading the current answer aloud
+    omabar-ask status           what is set up, as JSON
+    omabar-ask speak <text>     read text aloud (voice test)
+    omabar-ask setup            set up an agent and a voice, in a terminal
 
-notify() {
-  omarchy-notification-send -g $'\U000F0674' "$1" "$2" 2>/dev/null || notify-send "$1" "$2" 2>/dev/null || true
-}
+`ask` prints one JSON object per line:
+    {"t": "delta", "text": "..."}   more of the answer
+    {"t": "speak", "on": true}      started / stopped reading aloud
+    {"t": "done"}                   the answer is complete
+    {"t": "error", "text": "...", "setup": true}
 
-seconds() {
-  printf "%d.%03d" $(($1 / 1000)) $(($1 % 1000))
-}
+Agents
+    claude  Claude Code's `claude` command when it is installed (uses your
+            Claude sign-in, no key), else the Anthropic Python SDK with an
+            API key.
+    gemini  The Gemini API with a free key from aistudio.google.com/apikey.
 
-apply_audio() {
-  local title_lc=${1,,} state=${2:-on} mute id
-  [[ -n $title_lc ]] || return 0
-  command -v pactl >/dev/null 2>&1 || return 0
-  [[ $state == "off" ]] && mute=1 || mute=0
-  while IFS= read -r id; do
-    [[ -n $id ]] && pactl set-sink-input-mute "$id" "$mute" >/dev/null 2>&1 || true
-  done < <(
-    pactl list sink-inputs 2>/dev/null | awk -v needle="$title_lc" '
-      /^Sink Input #[0-9]+/ { id = substr($3, 2); next }
-      /media\.name =/ {
-        if (id != "" && index(tolower($0), needle) > 0) {
-          print id
-          id = ""
-        }
-      }
-    '
-  )
-}
+Voice: Piper when it and a voice are installed, else espeak-ng or spd-say.
+Speaking back is your machine's dictation (`omarchy dictation`), run by the
+box's microphone button.
 
-if [[ $action == "audio" ]]; then
-  title=$1
-  voice=${2:-on}
-  if [[ -z $title ]]; then
-    echo "Usage: omabar-ask audio <title> <on|off>" >&2
-    exit 1
-  fi
-  apply_audio "$title" "$voice"
-  exit 0
-fi
+Keys and choices live in ~/.config/omabar/agent.json (private to you):
+    gemini_key, anthropic_key, claude_model, gemini_model, piper_voice,
+    tts_command (a shell command that reads text on stdin and speaks it)
+The conversation is kept in $XDG_RUNTIME_DIR/omabar-ask until you log out.
+"""
+import datetime
+import getpass
+import glob
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
 
-case $action in
-  send)
-    url=$1
-    class_match=$2
-    title=$3
-    name=$4
-    question=$5
-    settle_ms=${6:-2500}
-    win_width=${7:-460}
-    win_height=${8:-640}
-    voice=${9:-on}
-    bar_pos=${10:-top}
-    if [[ -z $url || -z $question ]]; then
-      echo "Usage: omabar-ask send <url> <class-match> <title> <name> <question> [settle-ms] [width] [height] [voice] [bar-pos]" >&2
-      exit 1
-    fi
-    ;;
-  open)
-    url=$1
-    class_match=$2
-    title=$3
-    name=$4
-    question=""
-    settle_ms=0
-    win_width=${5:-460}
-    win_height=${6:-640}
-    voice=${7:-on}
-    bar_pos=${8:-top}
-    if [[ -z $url ]]; then
-      echo "Usage: omabar-ask open <url> <class-match> <title> <name> [width] [height] [voice] [bar-pos]" >&2
-      exit 1
-    fi
-    ;;
-  *)
-    echo "Usage: omabar-ask <send|open|audio> ..." >&2
-    exit 1
-    ;;
-esac
+CLAUDE_MODEL = "claude-opus-5-5"
+GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
+VOICE_NAME = "en_US-lessac-medium"
+VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/" + VOICE_NAME
+KEEP_TURNS = 40
 
-[[ $settle_ms =~ ^[0-9]+$ ]] || settle_ms=2500
-[[ $win_width =~ ^[0-9]+$ ]] || win_width=460
-[[ $win_height =~ ^[0-9]+$ ]] || win_height=640
-((win_width < 340)) && win_width=340
-((win_height < 360)) && win_height=360
+AGENTS = {"claude": "Claude", "gemini": "Gemini"}
 
-leave_on_clipboard() {
-  printf "%s" "$question" | wl-copy
-  notify "Prompt copied for $name" "$1 Paste it with Ctrl+V."
-}
 
-active_window_address() {
-  hyprctl activewindow -j 2>/dev/null | jq -r '.address // ""' 2>/dev/null
-}
+# ── where things live ─────────────────────────────────────────────────────
+def config_file():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "omabar", "agent.json")
 
-active_window_title() {
-  hyprctl activewindow -j 2>/dev/null | jq -r '.title // ""' 2>/dev/null
-}
 
-active_workspace_id() {
-  hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // ""' 2>/dev/null
-}
+def runtime_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(tempfile.gettempdir(), "omabar-%d" % os.getuid())
+    path = os.path.join(base, "omabar-ask")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
 
-list_client_addresses() {
-  hyprctl clients -j 2>/dev/null | jq -r '.[].address // empty' 2>/dev/null
-}
 
-# Match the dedicated Chromium/Brave/Vivaldi --app=<url> window for this agent,
-# never a regular full browser window.
-find_agent_window() {
-  local needle=${1,,}
-  [[ -n $needle ]] || return 0
-  hyprctl clients -j 2>/dev/null | jq -r --arg m "$needle" '
-    map(select(
-      ((.class // "" | ascii_downcase) | contains($m)) or
-      ((.initialClass // "" | ascii_downcase) | contains($m))
-    )) | first | .address // ""
-  ' 2>/dev/null
-}
+def voices_dir():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "omabar", "voices")
 
-# Fallback for a newly spawned webapp window whose browser class didn't follow
-# Chromium's standard host__path pattern.
-find_new_titled_window() {
-  local before_list=$1 needle=${2,,}
-  [[ -n $needle ]] || return 0
-  hyprctl clients -j 2>/dev/null | jq -r --arg before "$before_list" --arg t "$needle" '
-    ($before | split("\n") | map(select(length > 0))) as $seen |
-    map(select(
-      (.address as $a | ($seen | index($a)) == null) and
-      ((.title // "" | ascii_downcase) | contains($t))
-    )) | first | .address // ""
-  ' 2>/dev/null
-}
 
-window_state() {
-  local addr=$1
-  hyprctl clients -j 2>/dev/null | jq -r --arg a "$addr" '
-    map(select(.address == $a)) | first |
-    [(.workspace.id // "" | tostring), (if .floating then "1" else "0" end)] | @tsv
-  ' 2>/dev/null
-}
+def read_json(path, fallback):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, type(fallback)) else fallback
+    except (OSError, ValueError):
+        return fallback
 
-window_geometry() {
-  local req_w=$1 req_h=$2 pos=$3
-  hyprctl monitors -j 2>/dev/null | jq -r \
-    --argjson rw "$req_w" --argjson rh "$req_h" --arg pos "$pos" '
-    (map(select(.focused == true)) | first // .[0]) // empty |
-    ((.scale // 1) | if . <= 0 then 1 else . end) as $s |
-    (.transform // 0) as $tr |
-    (if ($tr == 1 or $tr == 3 or $tr == 5 or $tr == 7) then (.height / $s) else (.width / $s) end | floor) as $mw |
-    (if ($tr == 1 or $tr == 3 or $tr == 5 or $tr == 7) then (.width / $s) else (.height / $s) end | floor) as $mh |
-    (.x // 0 | floor) as $mx |
-    (.y // 0 | floor) as $my |
-    (.reserved // [0, 0, 0, 0]) as $r |
-    ($r[0] // 0 | floor) as $rl |
-    ($r[1] // 0 | floor) as $rt |
-    ($r[2] // 0 | floor) as $rr |
-    ($r[3] // 0 | floor) as $rb |
-    ([ $rw, ([ $mw - $rl - $rr - 24, 300 ] | max) ] | min | floor) as $w |
-    ([ $rh, ([ $mh - $rt - $rb - 32, 320 ] | max) ] | min | floor) as $h |
-    (if $pos == "bottom" then
-       [ $mx + $rl + (($mw - $rl - $rr - $w) / 2 | floor),
-         $my + $mh - ([ $rb, 44 ] | max) - $h - 12 ]
-     elif $pos == "left" then
-       [ $mx + ([ $rl, 44 ] | max) + 12,
-         $my + (($mh - $h) / 2 | floor) ]
-     elif $pos == "right" then
-       [ $mx + $mw - ([ $rr, 44 ] | max) - $w - 12,
-         $my + (($mh - $h) / 2 | floor) ]
-     else
-       [ $mx + $rl + (($mw - $rl - $rr - $w) / 2 | floor),
-         $my + ([ $rt, 44 ] | max) + 12 ]
-     end) as $xy |
-    "\($w) \($h) \($xy[0]) \($xy[1])"
-  ' 2>/dev/null
-}
 
-dock_window() {
-  local addr=$1 width=$2 height=$3 pos=$4
-  local geom w h x y
-  hyprctl dispatch setfloating "address:$addr" >/dev/null 2>&1 || true
-  geom=$(window_geometry "$width" "$height" "$pos")
-  if [[ -n $geom ]]; then
-    read -r w h x y <<<"$geom"
-    hyprctl dispatch resizewindowpixel "exact $w $h,address:$addr" >/dev/null 2>&1 || true
-    hyprctl dispatch movewindowpixel "exact $x $y,address:$addr" >/dev/null 2>&1 || true
-  fi
-  hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
-  hyprctl dispatch alterzorder "top,address:$addr" >/dev/null 2>&1 || true
-}
+def write_private(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+    os.replace(tmp, path)
 
-target_focused() {
-  local addr=$1 expected_title=$2 now
-  if [[ -n $addr ]]; then
-    now=$(active_window_address)
-    if [[ -n $now ]]; then
-      [[ $now == "$addr" ]]
-      return
-    fi
-  fi
-  now=$(active_window_title)
-  [[ -n $expected_title && ${now,,} == *"${expected_title,,}"* ]]
-}
 
-# ── find or launch the floating agent webapp window ──────────────────────
-wait_ticks=${OMABAR_ASK_WAIT_TICKS:-100}
-addr=$(find_agent_window "$class_match")
-reused=0
-webapp=0
+def config():
+    return read_json(config_file(), {})
 
-if [[ -n $addr ]]; then
-  reused=1
-  webapp=1
-  active_ws=$(active_workspace_id)
-  win_ws=""
-  win_floating="0"
-  state=$(window_state "$addr")
-  if [[ -n $state ]]; then
-    IFS=$'\t' read -r win_ws win_floating <<<"$state"
-  fi
-  if [[ -n $active_ws && -n $win_ws && $win_ws != "$active_ws" ]]; then
-    hyprctl dispatch movetoworkspacesilent "$active_ws,address:$addr" >/dev/null 2>&1 || true
-    dock_window "$addr" "$win_width" "$win_height" "$bar_pos"
-  elif [[ $win_floating != "1" ]]; then
-    dock_window "$addr" "$win_width" "$win_height" "$bar_pos"
-  else
-    hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
-    hyprctl dispatch alterzorder "top,address:$addr" >/dev/null 2>&1 || true
-  fi
-else
-  before_addrs=$(list_client_addresses)
-  if command -v omarchy-launch-webapp >/dev/null 2>&1 && omarchy-launch-webapp "$url"; then
-    webapp=1
-  elif command -v omarchy-launch-browser >/dev/null 2>&1 && omarchy-launch-browser "$url"; then
-    webapp=0
-  else
-    xdg-open "$url" || exit 1
-    webapp=0
-  fi
 
-  if ((webapp)); then
-    for ((i = 0; i < wait_ticks; i++)); do
-      addr=$(find_agent_window "$class_match")
-      [[ -n $addr ]] || addr=$(find_new_titled_window "$before_addrs" "$title")
-      [[ -n $addr ]] && break
-      sleep 0.2
-    done
-    if [[ -n $addr ]]; then
-      dock_window "$addr" "$win_width" "$win_height" "$bar_pos"
-    fi
-  fi
-fi
+EMIT_LOCK = threading.Lock()
 
-apply_audio "$title" "$voice"
 
-if [[ $action == "open" ]]; then
-  exit 0
-fi
+def emit(kind, **fields):
+    fields["t"] = kind
+    with EMIT_LOCK:
+        sys.stdout.write(json.dumps(fields) + "\n")
+        sys.stdout.flush()
 
-# ── send the prompt into the focused agent window ────────────────────────
-if ! command -v wtype >/dev/null 2>&1; then
-  leave_on_clipboard "wtype isn't installed, so it couldn't be typed in."
-  exit 0
-fi
 
-for ((i = 0; i < wait_ticks; i++)); do
-  target_focused "$addr" "$title" && break
-  sleep 0.2
-done
+class AgentError(Exception):
+    def __init__(self, text, setup=False):
+        super().__init__(text)
+        self.setup = setup
 
-if ! target_focused "$addr" "$title"; then
-  leave_on_clipboard "$name took too long to open."
-  exit 0
-fi
 
-# A freshly launched webapp needs time to load the page and focus its prompt
-# box; a reused window is already loaded.
-if ((reused)); then
-  sleep 0.15
-elif ((settle_ms > 0)); then
-  sleep "$(seconds "$settle_ms")"
-fi
+# ── what the agent is told ────────────────────────────────────────────────
+def system_prompt(voice):
+    lines = [
+        "You are the personal assistant in the user's desktop top bar. Your answer appears in a small "
+        "drop-down under the bar, so keep it short and conversational: lead with the answer, and add "
+        "detail only when it helps. The user can ask follow-up questions.",
+        "Today is %s." % datetime.date.today().strftime("%A, %B %-d, %Y"),
+    ]
+    if voice:
+        lines.append(
+            "Your answer is also read aloud, and the user may be replying by voice, so their words can "
+            "contain transcription slips. Write the way you would speak: plain sentences, no headings, "
+            "lists, tables, emoji or code blocks unless the user asks for them."
+        )
+    return "\n\n".join(lines)
 
-if ! target_focused "$addr" "$title"; then
-  # You switched away while it loaded; never type into another window.
-  leave_on_clipboard "You switched windows before it could be sent."
-  exit 0
-fi
 
-# Borrow the clipboard for the paste and restore whatever was on it.
-saved_type=$(wl-paste --list-types 2>/dev/null | grep -m1 -E '^(text/plain|image/(png|jpeg|webp|gif))' || true)
-saved=$(mktemp "${TMPDIR:-/tmp}/omabar-clip.XXXXXX")
-chmod 600 "$saved"
-[[ -n $saved_type ]] && wl-paste --no-newline --type "$saved_type" >"$saved" 2>/dev/null
+# ── the conversation so far ───────────────────────────────────────────────
+def session_file(agent):
+    return os.path.join(runtime_dir(), agent + ".json")
 
-printf "%s" "$question" | wl-copy
-sleep 0.15
-if target_focused "$addr" "$title"; then
-  wtype -M ctrl -k v -m ctrl
-  sleep 0.35
-fi
 
-if target_focused "$addr" "$title"; then
-  wtype -k Return
-else
-  notify "Not sent to $name" "You switched windows, so it was filled in but not sent. Press Enter there to send."
-fi
+def load_session(agent):
+    data = read_json(session_file(agent), {})
+    turns = [t for t in data.get("turns", []) if isinstance(t, dict) and t.get("text")]
+    return {"turns": turns, "claude_session": data.get("claude_session") or ""}
 
-sleep 0.4
-if [[ -n $saved_type ]]; then
-  if [[ $saved_type == text/plain* ]]; then
-    wl-copy <"$saved"
-  else
-    wl-copy --type "$saved_type" <"$saved"
-  fi
-fi
-rm -f -- "$saved"
 
-# Re-apply voice mute preference once the page has started replying.
-apply_audio "$title" "$voice"
+def save_session(agent, session):
+    session["turns"] = session["turns"][-KEEP_TURNS:]
+    write_private(session_file(agent), session)
+
+
+# ── speaking ──────────────────────────────────────────────────────────────
+def find_piper_voice(cfg):
+    wanted = cfg.get("piper_voice")
+    if isinstance(wanted, str) and os.path.isfile(os.path.expanduser(wanted)):
+        return os.path.expanduser(wanted)
+    found = sorted(glob.glob(os.path.join(voices_dir(), "*.onnx")))
+    if not found:
+        found = sorted(glob.glob("/usr/share/piper-voices/**/*.onnx", recursive=True))
+        english = [f for f in found if "/en" in f]
+        found = english or found
+    return found[0] if found else ""
+
+
+def find_player():
+    for name in ("pw-play", "paplay", "aplay"):
+        if shutil.which(name):
+            return name
+    return ""
+
+
+def voice_engine(cfg=None):
+    """(name, detail) of the way text gets spoken, or ("", "")."""
+    cfg = config() if cfg is None else cfg
+    custom = cfg.get("tts_command")
+    if isinstance(custom, str) and custom.strip():
+        return "custom", custom
+    piper = shutil.which("piper") or shutil.which("piper-tts")
+    if piper and find_player():
+        voice = find_piper_voice(cfg)
+        if voice:
+            return "piper", voice
+    for name in ("espeak-ng", "spd-say"):
+        if shutil.which(name):
+            return name, name
+    return "", ""
+
+
+def speakable(text):
+    """The text as it should be said: no markdown marks, links or code."""
+    text = re.sub(r"```.*?(```|$)", " ", text, flags=re.S)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"^\s{0,3}(#{1,6}|[-*+]|\d+[.)])\s+", "", text, flags=re.M)
+    text = re.sub(r"[*_`~#|>]+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+SENTENCE_END = re.compile(r"[.!?…:;]+[\"')\]]*\s+|\n+")
+
+
+def split_ready(buffer):
+    """(text ready to speak, the rest): everything up to the last sentence
+    end, so speech runs a sentence or more behind the stream, never mid-word."""
+    last = None
+    for match in SENTENCE_END.finditer(buffer):
+        last = match
+    if not last:
+        return "", buffer
+    return buffer[:last.end()], buffer[last.end():]
+
+
+class Speaker:
+    """Reads text aloud in the background, a few sentences at a time."""
+
+    def __init__(self, cfg, announce=True):
+        self.engine, self.detail = voice_engine(cfg)
+        self.announce = announce
+        self.queue = queue.Queue()
+        self.buffer = ""
+        self.child = None
+        self.stopped = False
+        self.spoke = False
+        self.hush_file = os.path.join(runtime_dir(), "hush")
+        self.piper = shutil.which("piper") or shutil.which("piper-tts") or ""
+        self.player = find_player()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    @property
+    def available(self):
+        return bool(self.engine)
+
+    def feed(self, text):
+        self.buffer += text
+        ready, self.buffer = split_ready(self.buffer)
+        if ready.strip():
+            self.queue.put(ready)
+
+    def finish(self):
+        """Says what is left and waits until it has been said."""
+        if self.buffer.strip():
+            self.queue.put(self.buffer)
+        self.buffer = ""
+        self.queue.put(None)
+        while self.thread.is_alive():
+            self.thread.join(0.2)
+
+    def stop(self):
+        self.stopped = True
+        child = self.child
+        if child and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def _hushed(self):
+        if self.stopped:
+            return True
+        if os.path.exists(self.hush_file):
+            self.stop()
+            return True
+        return False
+
+    def _run(self):
+        while True:
+            item = self.queue.get()
+            if item is None:
+                break
+            # Whatever else has piled up goes out in the same breath.
+            done = False
+            while True:
+                try:
+                    more = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+                if more is None:
+                    done = True
+                    break
+                item += more
+            text = speakable(item)
+            if text and not self._hushed():
+                if not self.spoke and self.announce:
+                    emit("speak", on=True)
+                self.spoke = True
+                self._say(text)
+            if done:
+                break
+        if self.spoke and self.announce:
+            emit("speak", on=False)
+
+    def _wait(self, child, feed=None):
+        self.child = child
+        if feed is not None:
+            try:
+                child.stdin.write(feed.encode("utf-8"))
+                child.stdin.close()
+            except OSError:
+                pass
+        while child.poll() is None:
+            if self._hushed():
+                break
+            try:
+                child.wait(0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        self.child = None
+        return child.returncode
+
+    def _spawn(self, argv, **extra):
+        return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True, **extra)
+
+    def _say(self, text):
+        try:
+            if self.engine == "custom":
+                self._wait(self._spawn(["sh", "-c", self.detail], stdin=subprocess.PIPE), text)
+            elif self.engine == "piper":
+                fd, wav = tempfile.mkstemp(prefix="say-", suffix=".wav", dir=runtime_dir())
+                os.close(fd)
+                try:
+                    code = self._wait(self._spawn([self.piper, "-m", self.detail, "-f", wav],
+                                                  stdin=subprocess.PIPE), text + "\n")
+                    if code == 0 and not self._hushed():
+                        self._wait(self._spawn([self.player, wav]))
+                finally:
+                    try:
+                        os.unlink(wav)
+                    except OSError:
+                        pass
+            elif self.engine == "espeak-ng":
+                self._wait(self._spawn(["espeak-ng", "-s", "165", "--stdin"], stdin=subprocess.PIPE), text)
+            elif self.engine == "spd-say":
+                self._wait(self._spawn(["spd-say", "-w", "-e"], stdin=subprocess.PIPE), text)
+        except OSError:
+            pass
+
+
+# ── Claude ────────────────────────────────────────────────────────────────
+def claude_way(cfg):
+    """How Claude gets asked here: "cli", "sdk" or ""."""
+    if shutil.which("claude"):
+        return "cli"
+    try:
+        import anthropic  # noqa: F401
+    except ImportError:
+        return ""
+    has_key = cfg.get("anthropic_key") or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    profile = os.path.isdir(os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "anthropic"))
+    return "sdk" if has_key or profile else ""
+
+
+def ask_claude_cli(question, session, cfg, voice, on_text, children):
+    argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--system-prompt", system_prompt(voice),
+            "--permission-mode", "dontAsk", "--allowedTools", "WebSearch,WebFetch"]
+    if cfg.get("claude_model"):
+        argv += ["--model", str(cfg["claude_model"])]
+    if session.get("claude_session"):
+        argv += ["--resume", session["claude_session"]]
+    # An empty folder of its own, so no project's settings or files come along.
+    cwd = os.path.join(runtime_dir(), "claude")
+    os.makedirs(cwd, mode=0o700, exist_ok=True)
+    child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+    children.append(child)
+    child.stdin.write(question.encode("utf-8"))
+    child.stdin.close()
+
+    said = []
+    failure = ""
+    for raw in child.stdout:
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("session_id"):
+            session["claude_session"] = event["session_id"]
+        kind = event.get("type")
+        if kind == "stream_event":
+            inner = event.get("event") or {}
+            delta = inner.get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text") and not event.get("parent_tool_use_id"):
+                said.append(delta["text"])
+                on_text(delta["text"])
+            elif inner.get("type") == "content_block_start" and said and not said[-1].endswith("\n"):
+                # A new block after a web lookup starts on its own line.
+                if (inner.get("content_block") or {}).get("type") == "text":
+                    said.append("\n\n")
+                    on_text("\n\n")
+        elif kind == "result":
+            if event.get("is_error"):
+                failure = str(event.get("result") or "Claude couldn't answer.")
+            elif not said and event.get("result"):
+                said.append(str(event["result"]))
+                on_text(said[-1])
+    code = child.wait()
+    if failure or (code != 0 and not said):
+        detail = failure
+        if not detail:
+            errors = child.stderr.read().decode("utf-8", "replace").strip().splitlines()
+            detail = errors[-1] if errors else "Claude Code stopped without an answer."
+        if session.get("claude_session") and re.search(r"session|conversation", detail, re.I):
+            # The remembered conversation is gone; the next question starts a new one.
+            session["claude_session"] = ""
+        raise AgentError(detail, setup=bool(re.search(r"log ?in|auth|credential|api key", detail, re.I)))
+    return "".join(said)
+
+
+def ask_claude_sdk(question, session, cfg, voice, on_text):
+    import anthropic
+
+    key = cfg.get("anthropic_key")
+    client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+    model = str(cfg.get("claude_model") or CLAUDE_MODEL)
+    messages = [{"role": "user" if t["role"] == "user" else "assistant", "content": t["text"]}
+                for t in session["turns"]]
+    messages.append({"role": "user", "content": question})
+    base = dict(model=model, max_tokens=16000, system=system_prompt(voice), messages=messages,
+                output_config={"effort": "low"})
+
+    def run(open_stream):
+        said = []
+        with open_stream() as stream:
+            for text in stream.text_stream:
+                said.append(text)
+                on_text(text)
+            final = stream.get_final_message()
+        if final.stop_reason == "refusal" and not said:
+            raise AgentError("Claude declined to answer that.")
+        return "".join(said)
+
+    try:
+        try:
+            # A declined request is retried on a fallback model inside the same call.
+            return run(lambda: client.beta.messages.stream(
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **base))
+        except TypeError:
+            # An older SDK without the fallbacks parameter.
+            return run(lambda: client.messages.stream(**base))
+    except anthropic.AuthenticationError:
+        raise AgentError("Claude didn't accept the API key.", setup=True)
+    except anthropic.RateLimitError:
+        raise AgentError("Claude is rate limited right now. Try again in a moment.")
+    except anthropic.APIStatusError as error:
+        raise AgentError("Claude answered with an error (%s): %s" % (error.status_code, error.message))
+    except anthropic.APIConnectionError:
+        raise AgentError("Couldn't reach Claude. Check your connection.")
+
+
+# ── Gemini ────────────────────────────────────────────────────────────────
+def gemini_key(cfg):
+    return cfg.get("gemini_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+
+
+def ask_gemini(question, session, cfg, voice, on_text):
+    key = gemini_key(cfg)
+    if not key:
+        raise AgentError("Gemini needs an API key.", setup=True)
+    contents = [{"role": "user" if t["role"] == "user" else "model", "parts": [{"text": t["text"]}]}
+                for t in session["turns"]]
+    contents.append({"role": "user", "parts": [{"text": question}]})
+    body = {"system_instruction": {"parts": [{"text": system_prompt(voice)}]}, "contents": contents}
+    url = (os.environ.get("OMABAR_GEMINI_URL") or GEMINI_URL).format(model=cfg.get("gemini_model") or GEMINI_MODEL)
+    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                     headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+    said = []
+    blocked = ""
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    chunk = json.loads(line[5:])
+                except ValueError:
+                    continue
+                feedback = chunk.get("promptFeedback") or {}
+                if feedback.get("blockReason"):
+                    blocked = str(feedback["blockReason"])
+                for candidate in chunk.get("candidates") or []:
+                    for part in (candidate.get("content") or {}).get("parts") or []:
+                        if part.get("text") and not part.get("thought"):
+                            said.append(part["text"])
+                            on_text(part["text"])
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            detail = (json.loads(error.read().decode("utf-8", "replace")).get("error") or {}).get("message", "")
+        except (ValueError, AttributeError):
+            pass
+        bad_key = error.code in (400, 401, 403) and re.search(r"api.?key|permission|credential", detail, re.I)
+        raise AgentError(detail or "Gemini answered with an error (%d)." % error.code, setup=bool(bad_key))
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise AgentError("Couldn't reach Gemini. Check your connection.")
+    if not said:
+        raise AgentError("Gemini declined to answer that." if blocked else "Gemini sent back an empty answer.")
+    return "".join(said)
+
+
+# ── commands ──────────────────────────────────────────────────────────────
+def status():
+    cfg = config()
+    way = claude_way(cfg)
+    engine, _ = voice_engine(cfg)
+    return {
+        "agents": {
+            "claude": {"ready": bool(way), "via": way},
+            "gemini": {"ready": bool(gemini_key(cfg)), "via": "key" if gemini_key(cfg) else ""},
+        },
+        "voice": engine,
+        "dictation": bool(shutil.which("omarchy-dictation")),
+    }
+
+
+def cmd_ask(args):
+    agent = "claude"
+    voice = False
+    question = ""
+    while args:
+        arg = args.pop(0)
+        if arg == "--agent" and args:
+            agent = args.pop(0).lower()
+        elif arg == "--voice":
+            voice = True
+        elif arg == "--":
+            question = " ".join(args)
+            break
+        else:
+            question = " ".join([arg] + args)
+            break
+    question = question.strip()
+    if agent not in AGENTS:
+        agent = "claude"
+    if not question:
+        print("Usage: omabar-ask ask [--agent claude|gemini] [--voice] -- <question>", file=sys.stderr)
+        return 1
+
+    cfg = config()
+    session = load_session(agent)
+    try:
+        os.unlink(os.path.join(runtime_dir(), "hush"))
+    except OSError:
+        pass
+    speaker = Speaker(cfg) if voice else None
+    children = []
+    said = []
+
+    def on_text(text):
+        said.append(text)
+        emit("delta", text=text)
+        if speaker:
+            speaker.feed(text)
+
+    def remember():
+        if not said:
+            return
+        session["turns"].append({"role": "user", "text": question})
+        session["turns"].append({"role": "agent", "text": "".join(said)})
+        save_session(agent, session)
+
+    def stopped(*_):
+        # Stopped from the box: keep what was said so a follow-up makes sense.
+        if speaker:
+            speaker.stop()
+        for child in children:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            remember()
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
+    signal.signal(signal.SIGHUP, stopped)
+
+    try:
+        if agent == "gemini":
+            ask_gemini(question, session, cfg, voice, on_text)
+        else:
+            way = claude_way(cfg)
+            if way == "cli":
+                ask_claude_cli(question, session, cfg, voice, on_text, children)
+            elif way == "sdk":
+                ask_claude_sdk(question, session, cfg, voice, on_text)
+            else:
+                raise AgentError("Claude isn't set up yet.", setup=True)
+    except AgentError as error:
+        if speaker:
+            speaker.stop()
+        remember()
+        save_session(agent, session)
+        emit("error", text=str(error), setup=error.setup)
+        return 2
+    remember()
+    emit("done", voice=bool(speaker and speaker.available))
+    if speaker:
+        speaker.finish()
+    return 0
+
+
+def cmd_reset():
+    for agent in AGENTS:
+        try:
+            os.unlink(session_file(agent))
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_hush():
+    with open(os.path.join(runtime_dir(), "hush"), "w"):
+        pass
+    return 0
+
+
+def cmd_speak(args):
+    text = " ".join(args).strip() or sys.stdin.read()
+    speaker = Speaker(config(), announce=False)
+    if not speaker.available:
+        print("No voice is installed. Run: omabar-ask setup", file=sys.stderr)
+        return 1
+    signal.signal(signal.SIGTERM, lambda *_: (speaker.stop(), os._exit(0)))
+    speaker.feed(text)
+    speaker.finish()
+    return 0
+
+
+def yes(prompt):
+    try:
+        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def download(url, target):
+    request = urllib.request.Request(url, headers={"User-Agent": "omabar"})
+    with urllib.request.urlopen(request, timeout=60) as response, open(target + ".part", "wb") as out:
+        shutil.copyfileobj(response, out)
+    os.replace(target + ".part", target)
+
+
+def cmd_setup():
+    cfg = config()
+    print("Omabar agent setup\n")
+
+    print("Claude")
+    way = claude_way(cfg)
+    if way == "cli":
+        print("  Ready. It uses Claude Code (the `claude` command) with your Claude sign-in.")
+        print("  If answers fail with a sign-in error, run `claude` once in a terminal and log in.")
+    elif way == "sdk":
+        print("  Ready. It uses the Anthropic API.")
+    else:
+        print("  Not set up. The easy way: install Claude Code and sign in with your Claude account,")
+        print("    omarchy default agent claude      (then run `claude` once and log in)")
+        print("  Or use an API key: install python-anthropic, then paste a key from")
+        print("    https://platform.claude.com below.")
+        try:
+            import anthropic  # noqa: F401
+            key = getpass.getpass("  Anthropic API key (Enter to skip): ").strip()
+            if key:
+                cfg["anthropic_key"] = key
+                write_private(config_file(), cfg)
+                print("  Saved.")
+        except ImportError:
+            pass
+
+    print("\nGemini")
+    if gemini_key(cfg):
+        print("  Ready.")
+    else:
+        print("  Needs a free API key from https://aistudio.google.com/apikey")
+    try:
+        key = getpass.getpass("  Gemini API key (Enter to %s): " % ("keep the current one" if gemini_key(cfg) else "skip")).strip()
+    except EOFError:
+        key = ""
+    if key:
+        cfg["gemini_key"] = key
+        write_private(config_file(), cfg)
+        print("  Saved.")
+
+    print("\nVoice")
+    piper = shutil.which("piper") or shutil.which("piper-tts")
+    if not piper:
+        print("  Piper gives a natural voice that runs on this machine.")
+        if shutil.which("omarchy-pkg-aur-add") and yes("  Install Piper now (piper-tts, from the AUR)?"):
+            subprocess.call(["omarchy-pkg-aur-add", "piper-tts"])
+            piper = shutil.which("piper") or shutil.which("piper-tts")
+        elif not shutil.which("omarchy-pkg-aur-add"):
+            print("  Install the `piper-tts` package to use it.")
+    if piper and not find_piper_voice(cfg):
+        if yes("  Download the %s voice (about 60 MB)?" % VOICE_NAME):
+            os.makedirs(voices_dir(), exist_ok=True)
+            try:
+                for suffix in (".onnx.json", ".onnx"):
+                    print("  Downloading %s%s ..." % (VOICE_NAME, suffix))
+                    download(VOICE_URL + suffix, os.path.join(voices_dir(), VOICE_NAME + suffix))
+            except (OSError, urllib.error.URLError) as error:
+                print("  Couldn't download the voice: %s" % error)
+    engine, _ = voice_engine(cfg)
+    if engine:
+        print("  Speaking with: %s" % engine)
+        speaker = Speaker(cfg, announce=False)
+        speaker.feed("Voice chat is ready. Ask me anything from the bar.")
+        speaker.finish()
+    else:
+        print("  No voice yet. Answers will show as text until Piper or espeak-ng is installed.")
+
+    print("\nTalking back")
+    if shutil.which("omarchy-dictation"):
+        print("  The microphone button uses Omarchy dictation. If it does nothing, pick a")
+        print("  backend in Setup > Defaults > Dictation.")
+    else:
+        print("  Omarchy dictation wasn't found, so the microphone button is hidden.")
+    print("\nDone. Open the sparkle on the bar and ask something.")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 1
+    action, rest = argv[0], argv[1:]
+    if action == "ask":
+        return cmd_ask(rest)
+    if action == "reset":
+        return cmd_reset()
+    if action == "hush":
+        return cmd_hush()
+    if action == "status":
+        print(json.dumps(status()))
+        return 0
+    if action == "speak":
+        return cmd_speak(rest)
+    if action == "setup":
+        return cmd_setup()
+    print("Usage: omabar-ask <ask|reset|hush|status|speak|setup> ...", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
