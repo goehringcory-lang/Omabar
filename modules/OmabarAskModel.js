@@ -3,16 +3,16 @@
 // prompts. Kept apart from the QML so tests/test_ask_model.py can run it
 // under node.
 
-// Supported agents, in default order.
+// Supported agents, in default order. Gemini is the default.
 //   id   - setting key ("claude", "gemini"), also bin/omabar-ask's --agent
 //   name - label on the chip
 //   full - name used in the placeholder and notices
 var AGENTS = [
-  { id: "claude", name: "Claude", full: "Claude" },
-  { id: "gemini", name: "Gemini", full: "Gemini" }
+  { id: "gemini", name: "Gemini", full: "Gemini" },
+  { id: "claude", name: "Claude", full: "Claude" }
 ]
 
-var DEFAULT_AGENT = "claude"
+var DEFAULT_AGENT = "gemini"
 
 // Ids from before the box answered in place ("duet" was Claude Duet's page).
 var OLD_IDS = { duet: "claude" }

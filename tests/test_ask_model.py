@@ -22,13 +22,14 @@ def call(fn, *args):
 
 @unittest.skipUnless(NODE, "node is not installed")
 class AskModelTest(unittest.TestCase):
-    def test_claude_and_gemini_are_offered_claude_first(self):
-        self.assertEqual(call("agentIds"), ["claude", "gemini"])
-        self.assertEqual(call("agent", "nonsense")["id"], "claude")
+    def test_gemini_and_claude_are_offered_gemini_first(self):
+        self.assertEqual(call("agentIds"), ["gemini", "claude"])
+        self.assertEqual(call("agent", "nonsense")["id"], "gemini")
+        self.assertEqual(call("pick", None, call("shown", None), None), "gemini")
         # A choice saved by the older browser-window box still means Claude.
         self.assertEqual(call("agent", "duet")["id"], "claude")
         self.assertEqual([a["id"] for a in call("shown", ["duet", "gemini", "duet"])], ["claude", "gemini"])
-        self.assertEqual([a["id"] for a in call("shown", ["nope"])], ["claude", "gemini"])
+        self.assertEqual([a["id"] for a in call("shown", ["nope"])], ["gemini", "claude"])
 
     def test_command_asks_the_helper_and_never_a_browser(self):
         self.assertEqual(call("command", "gemini", "  what's up\r\nnext?  ", True),

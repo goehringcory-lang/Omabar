@@ -515,7 +515,7 @@ def status():
 
 
 def cmd_ask(args):
-    agent = "claude"
+    agent = "gemini"
     voice = False
     question = ""
     while args:
@@ -532,7 +532,7 @@ def cmd_ask(args):
             break
     question = question.strip()
     if agent not in AGENTS:
-        agent = "claude"
+        agent = "gemini"
     if not question:
         print("Usage: omabar-ask ask [--agent claude|gemini] [--voice] -- <question>", file=sys.stderr)
         return 1

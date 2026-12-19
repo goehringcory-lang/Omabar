@@ -15,8 +15,8 @@
 // sign-in or takes a Gemini key, and installs a voice.
 //
 // Settings (inline on the shell.json entry):
-//   agents - which agents to offer, in order (default ["claude", "gemini"])
-//   agent  - agent on first run (default "claude"); your last choice and the
+//   agents - which agents to offer, in order (default ["gemini", "claude"])
+//   agent  - agent on first run (default "gemini"); your last choice and the
 //            voice switch are remembered in ~/.config/omabar/ask.json
 //   voice  - voice chat on first run (default true)
 //   hover  - false opens the box on click only (default true)
@@ -40,7 +40,7 @@ Item {
     return v === undefined || v === null ? fallback : v
   }
 
-  readonly property var agents: Model.shown(setting("agents", ["claude", "gemini"]))
+  readonly property var agents: Model.shown(setting("agents", ["gemini", "claude"]))
   readonly property bool hoverOpens: setting("hover", true) !== false
   readonly property string fontName: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
   readonly property string helper: String(Qt.resolvedUrl("../bin/omabar-ask")).replace(/^file:\/\//, "")
