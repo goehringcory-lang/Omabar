@@ -20,7 +20,7 @@
 #           of the clock)
 #   right   the hover drawer handle (always leftmost), AI usage (Omarchy
 #           agents, plus ai-usagebar when installed), notifications,
-#           Thunderbird mail, Omarchy settings, and battery. The drawer holds every other plugin widget
+#           Omarchy settings, and battery. The drawer holds every other plugin widget
 #           you have installed (each one once), Omaland,
 #           Bluetooth, Wi-Fi, audio, display and keyboard layout.
 
@@ -268,7 +268,6 @@ doctor() {
   echo "spotify: $("$PLUGIN_DIR/bin/omabar-spotify" status 2>&1 | head -c 300 || true)"
   echo "calendar: $("$PLUGIN_DIR/bin/omabar-gcal" status 2>&1 | head -c 300 || true)"
   echo "agent: $("$PLUGIN_DIR/bin/omabar-ask" status 2>&1 | head -c 300 || true)"
-  echo "mail: $("$PLUGIN_DIR/bin/omabar-mail-unread" 2>&1 | head -c 300 || true)"
   echo "keep: $("$PLUGIN_DIR/bin/omabar-keep" status 2>&1 | head -c 300 || true)"
   printf 'secret-tool: %s\n' "$(command -v secret-tool || echo 'missing (sudo pacman -S --needed libsecret gnome-keyring)')"
   echo "weather cache: $(ls "$OMABAR_CACHE_DIR" 2>/dev/null | grep -i weather | tr '\n' ' ' || true)"
@@ -527,7 +526,7 @@ jq -S \
         + ($omaplug | map({ id: . }))
         + [ { id: "omarchy.system-update" } ]
       ),
-      # Always in view: AI usage, notifications, mail, settings, battery. The rest
+      # Always in view: AI usage, notifications, settings, battery. The rest
       # waits in the hover drawer (tray).
       right: (
         # The drawer handle leads the group, so it stays leftmost and widgets
@@ -538,7 +537,6 @@ jq -S \
         + ($usage | map({ id: . }))
         + [
             { id: "omabar-notifications", type: "qml", source: ($dir + "/modules/OmabarNotifications.qml") },
-            { id: "omabar-mail", type: "qml", source: ($dir + "/modules/OmabarMail.qml"), app: "thunderbird" },
             { id: "omabar-settings", type: "command", text: "󰒓",
               tooltip: "Omarchy settings", onClick: "omarchy-menu toggle setup" },
             # Omabar battery widget: reads each pack, so a T480 removable
