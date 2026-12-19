@@ -16,8 +16,8 @@
 //
 // Settings (inline on the shell.json entry):
 //   agents - which agents to offer, in order (default ["gemini", "claude"])
-//   agent  - agent on first run (default "gemini"); your last choice and the
-//            voice switch are remembered in ~/.config/omabar/ask.json
+//   agent  - agent to start on (default "gemini"); the chip you click last
+//            and the voice switch are remembered in ~/.config/omabar/ask.json
 //   voice  - voice chat on first run (default true)
 //   hover  - false opens the box on click only (default true)
 import QtQuick
@@ -46,10 +46,13 @@ Item {
   readonly property string helper: String(Qt.resolvedUrl("../bin/omabar-ask")).replace(/^file:\/\//, "")
   readonly property string storeFile: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omabar/ask.json"
 
-  // The agent you chose, and the one in use: the first that is set up when
-  // yours isn't.
+  // The agent you chose, and the one in use (the first offered when yours
+  // isn't on the list).
   property string chosenId: String(setting("agent", Model.DEFAULT_AGENT))
-  readonly property string agentId: Model.pick(chosenId, agents, status)
+  // True once you have clicked an agent's chip. Only then is the agent kept
+  // in ask.json, so a default saved by an older version never sticks.
+  property bool picked: false
+  readonly property string agentId: Model.pick(chosenId, agents)
   property bool voice: setting("voice", true) !== false
   property var history: []
 
@@ -111,14 +114,19 @@ Item {
       var data
       try { data = JSON.parse(text()) } catch (e) { return }
       if (!data || typeof data !== "object") return
-      if (data.agent || data.provider) root.chosenId = String(data.agent || data.provider)
+      if (data.picked === true && data.agent) {
+        root.chosenId = String(data.agent)
+        root.picked = true
+      }
       if (typeof data.voice === "boolean") root.voice = data.voice
       if (Array.isArray(data.history)) root.history = data.history.filter(function(q) { return typeof q === "string" })
     }
   }
 
   function save() {
-    var json = JSON.stringify({ agent: root.chosenId, voice: root.voice, history: root.history })
+    var data = { voice: root.voice, history: root.history }
+    if (root.picked) { data.agent = root.chosenId; data.picked = true }
+    var json = JSON.stringify(data)
     // Made private (the prompts are yours), and moved into place whole.
     Quickshell.execDetached(["sh", "-c", 'umask 077; mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"', "sh", root.storeFile, json])
   }
@@ -187,6 +195,7 @@ Item {
     if (id === root.agentId) return
     root.stop()
     root.chosenId = id
+    root.picked = true
     save()
   }
 

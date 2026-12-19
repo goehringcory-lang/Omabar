@@ -48,22 +48,14 @@ function shown(only) {
   return out.length ? out : AGENTS.slice()
 }
 
-// The agent to start on: the wanted one when it is offered and set up, else
-// the first offered one that is set up, else the wanted one. `status` is
-// `omabar-ask status` (null before it has answered).
-function pick(wanted, offered, status) {
+// The agent in use: the wanted one when it is offered, else the first one
+// offered. It stays the one you chose even before it is set up; the box then
+// offers its setup rather than quietly answering with another agent.
+function pick(wanted, offered) {
   var list = Array.isArray(offered) && offered.length ? offered : AGENTS
   var id = agentId(wanted)
-  var known = false
-  for (var i = 0; i < list.length; i++) if (list[i].id === id) known = true
-  if (!known) id = list[0].id
-  if (!status || !status.agents) return id
-  if (status.agents[id] && status.agents[id].ready) return id
-  for (var j = 0; j < list.length; j++) {
-    var other = status.agents[list[j].id]
-    if (other && other.ready) return list[j].id
-  }
-  return id
+  for (var i = 0; i < list.length; i++) if (list[i].id === id) return id
+  return list[0].id
 }
 
 function ready(id, status) {
