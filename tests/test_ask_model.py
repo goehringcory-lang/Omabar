@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import unittest
-from urllib.parse import unquote
 
 MODEL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "modules", "OmabarAskModel.js")
 NODE = shutil.which("node")
@@ -23,71 +22,60 @@ def call(fn, *args):
 
 @unittest.skipUnless(NODE, "node is not installed")
 class AskModelTest(unittest.TestCase):
-    def test_claude_link_carries_the_question_intact(self):
-        q = "What's 2 + 2? & why #math\nsecond line"
-        plan = call("plan", "claude", "  " + q + "  ")
-        self.assertTrue(plan["url"].startswith("https://claude.ai/new?q="))
-        # Claude's link only fills the question in, so Enter is pressed after.
-        self.assertEqual(plan["mode"], "enter")
-        self.assertEqual(unquote(plan["url"].split("?q=", 1)[1]), q)
-        # Nothing that would end the query or start a fragment survives raw.
-        self.assertNotIn("&", plan["url"].split("?q=", 1)[1])
-        self.assertNotIn("#", plan["url"])
-
-    def test_gemini_is_pasted_in(self):
-        plan = call("plan", "gemini", "hello")
-        self.assertEqual(plan["mode"], "paste")
+    def test_gemini_agent_is_default_and_uses_agent_url(self):
+        self.assertEqual(call("agentIds"), ["gemini", "duet"])
+        plan = call("plan", "gemini", "  check my calendar\nfor tomorrow  ")
+        self.assertEqual(plan["id"], "gemini")
+        self.assertEqual(plan["name"], "Gemini Agent")
         self.assertEqual(plan["title"], "Gemini")
-        self.assertEqual(plan["url"], "https://gemini.google.com/app")
+        self.assertEqual(plan["url"], "https://gemini.google.com/agent")
+        self.assertEqual(plan["classMatch"], "gemini.google.com__agent")
+        self.assertEqual(plan["question"], "check my calendar\nfor tomorrow")
+        self.assertTrue(plan["voice"])
 
-    def test_grok_link_and_agents_are_pasted_in(self):
-        grok = call("plan", "grok", "hi")
-        self.assertTrue(grok["url"].startswith("https://grok.com/?q="))
-        self.assertEqual(grok["mode"], "link")
-        for agent in ("duet", "dot"):
-            self.assertEqual(call("plan", agent, "hi")["mode"], "paste")
-
-    def test_links_setting_picks_the_page(self):
-        plan = call("plan", "duet", "hi", {"duet": "https://claude.ai/duet"})
+    def test_duet_uses_claude_duet_url_and_class_match(self):
+        plan = call("plan", "duet", "draft a reply", None, False)
+        self.assertEqual(plan["id"], "duet")
+        self.assertEqual(plan["name"], "Claude Duet")
+        self.assertEqual(plan["title"], "Claude")
         self.assertEqual(plan["url"], "https://claude.ai/duet")
-        self.assertEqual(plan["mode"], "paste")
-        # Only https links are taken.
-        self.assertEqual(call("plan", "duet", "hi", {"duet": "javascript:alert(1)"})["url"], "https://claude.ai/")
+        self.assertEqual(plan["classMatch"], "claude.ai__duet")
+        self.assertEqual(plan["question"], "draft a reply")
+        self.assertFalse(plan["voice"])
 
-    def test_pictures_are_always_pasted_in(self):
-        # Even sites whose link asks by itself: a picture can't ride in a link.
-        for pid, home in (("claude", "https://claude.ai/new"), ("chatgpt", "https://chatgpt.com/"), ("grok", "https://grok.com/")):
-            plan = call("plan", pid, "what is this?", None, 1)
-            self.assertEqual(plan["mode"], "paste")
-            self.assertEqual(plan["url"], home)
+    def test_open_plan_opens_window_without_prompt(self):
+        opened = call("openPlan", "gemini", None, True)
+        self.assertEqual(opened["url"], "https://gemini.google.com/agent")
+        self.assertEqual(opened["classMatch"], "gemini.google.com__agent")
+        self.assertTrue(opened["voice"])
+        self.assertNotIn("question", opened)
 
-    def test_a_picture_alone_is_a_question(self):
-        self.assertIsNone(call("plan", "claude", "  ", None, 0))
-        self.assertEqual(call("plan", "claude", "", None, 2)["mode"], "paste")
+    def test_links_setting_overrides_url_and_updates_class_match(self):
+        plan = call("plan", "duet", "hi", {"duet": "https://claude.ai/duet/team"})
+        self.assertEqual(plan["url"], "https://claude.ai/duet/team")
+        self.assertEqual(plan["classMatch"], "claude.ai__duet_team")
+        # Only https links are accepted.
+        bad = call("plan", "duet", "hi", {"duet": "javascript:alert(1)"})
+        self.assertEqual(bad["url"], "https://claude.ai/duet")
+        self.assertEqual(bad["classMatch"], "claude.ai__duet")
 
-    def test_add_picture_caps_and_skips_repeats(self):
-        pics = []
-        for i in range(6):
-            pics = call("addPicture", pics, "/run/user/1000/omabar-ask/p%d.png" % i)
-        self.assertEqual(len(pics), 4)
-        self.assertEqual(call("addPicture", ["/a.png"], "/a.png"), ["/a.png"])
-        self.assertEqual(call("addPicture", ["/a.png"], ""), ["/a.png"])
+    def test_class_match_handles_root_and_trailing_slashes(self):
+        self.assertEqual(call("classMatch", "https://gemini.google.com/agent/"), "gemini.google.com__agent")
+        self.assertEqual(call("classMatch", "https://claude.ai/"), "claude.ai__")
+        self.assertEqual(call("classMatch", "http://insecure.example/"), "")
 
-    def test_long_question_is_pasted_in(self):
-        plan = call("plan", "chatgpt", "word " * 3000)
-        self.assertEqual(plan["mode"], "paste")
-        self.assertEqual(plan["url"], "https://chatgpt.com/")
+    def test_empty_prompt_plans_nothing(self):
+        self.assertIsNone(call("plan", "gemini", "   \r\n "))
 
-    def test_empty_question_asks_nothing(self):
-        self.assertIsNone(call("plan", "claude", "   \n "))
-
-    def test_unknown_provider_falls_back_to_first(self):
-        self.assertEqual(call("provider", "nope")["id"], "claude")
+    def test_unknown_agent_falls_back_to_gemini(self):
+        self.assertEqual(call("agent", "claude")["id"], "gemini")
+        self.assertEqual(call("agent", "nope")["id"], "gemini")
 
     def test_shown_follows_setting_order_and_ignores_unknown(self):
-        ids = [p["id"] for p in call("shown", ["Gemini", "bogus", "claude", "gemini"])]
-        self.assertEqual(ids, ["gemini", "claude"])
-        self.assertEqual([p["id"] for p in call("shown", [])], ["claude", "chatgpt", "gemini", "grok", "duet", "dot"])
+        ids = [a["id"] for a in call("shown", ["Duet", "chatgpt", "gemini", "duet"])]
+        self.assertEqual(ids, ["duet", "gemini"])
+        self.assertEqual([a["id"] for a in call("shown", [])], ["gemini", "duet"])
+        self.assertEqual([a["id"] for a in call("shown", ["claude", "grok"])], ["gemini", "duet"])
 
     def test_history_newest_first_without_repeats(self):
         h = call("remember", ["b", "a"], " a ", 20)

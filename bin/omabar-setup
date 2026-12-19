@@ -14,7 +14,7 @@
 #
 # Layout
 #   left    Omarchy menu (accent tile), workspace dots with a water-drop switch
-#   center  quick indicators, weather with the moon phase, Ask box, Spotify
+#   center  quick indicators, weather with the moon phase, Agent box, Spotify
 #           mini player, split-flap clock (the world clock, restyled with
 #           split-flap times, and omaplug, the plugin manager, sit just right
 #           of the clock)

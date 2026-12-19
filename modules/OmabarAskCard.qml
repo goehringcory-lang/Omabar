@@ -1,11 +1,10 @@
-// The Ask box's drop-down: a row of chat sites to pick from, a text box for
-// the question, a mic for dictation and a send button. Enter asks, Shift+Enter
-// starts a new line, Up brings back the last question, Escape closes. Ctrl+V
-// with a screenshot or photo on the clipboard adds it as a small thumbnail at
-// the top of the box (up to four); hover one and click its × to take it out.
+// The Agent box's drop-down: Gemini Agent (default) and Claude Duet switcher,
+// a button to open/focus the floating agent window, an auto-focused text box
+// ready for typing or native dictation, a voice response toggle, and a send
+// button. Enter sends, Shift+Enter starts a new line, Ctrl+Tab switches agent,
+// Up/Down recalls recent prompts, Escape closes.
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Effects
 import qs.Commons
 import qs.Commons as Commons
 import "OmabarAskModel.js" as Model
@@ -16,34 +15,25 @@ FocusScope {
   property color ink: Commons.Color.popups.text
   property color accent: Commons.Color.accent
   property string fontName: "monospace"
-  property var providers: Model.PROVIDERS
-  property string providerId: "claude"
-  property bool listening: false
-  property bool dictationReady: true
+  property var agents: Model.AGENTS
+  property string agentId: Model.DEFAULT_AGENT
+  property bool voice: true
   property var history: []
-  // Paths of the pictures pasted in (saved by bin/omabar-ask-image).
-  property var pictures: []
-  // A short note under the box for a moment, e.g. when it's full.
-  property string note: ""
 
-  readonly property var current: Model.provider(card.providerId)
+  readonly property var current: Model.agent(card.agentId)
   readonly property bool hasText: Model.clean(field.text) !== ""
-  readonly property bool hasPictures: card.pictures.length > 0
-  readonly property bool canAsk: card.hasText || card.hasPictures
+  readonly property bool canSend: card.hasText
   readonly property bool typing: field.activeFocus
   property alias text: field.text
   // Ink that reads on the accent color, as on the Omarchy button's tile.
   readonly property bool lightAccent: (0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b) > 0.5
   readonly property color onAccent: lightAccent ? Qt.rgba(0.06, 0.06, 0.08, 0.92) : Qt.rgba(1, 1, 1, 0.95)
 
-  signal ask(string providerId, string text)
-  signal pickProvider(string providerId)
-  signal toggleDictation()
+  signal send(string agentId, string text)
+  signal pickAgent(string agentId)
+  signal openAgentWindow(string agentId)
+  signal toggleVoice()
   signal closeRequested()
-  // Ctrl+V: the owner looks for a picture on the clipboard, and calls
-  // pasteText() if there is none.
-  signal pasteRequested()
-  signal removePicture(string path)
 
   property int recall: -1
 
@@ -58,23 +48,19 @@ FocusScope {
   }
 
   function submit() {
-    if (!card.canAsk) return
-    card.ask(card.providerId, field.text)
+    if (!card.canSend) return
+    card.send(card.agentId, field.text)
   }
 
-  function pasteText() {
-    field.paste()
-  }
-
-  function flash(text) {
-    card.note = text
-    noteTimer.restart()
-  }
-
-  Timer {
-    id: noteTimer
-    interval: 2400
-    onTriggered: card.note = ""
+  function cycleAgent() {
+    if (!card.agents || card.agents.length < 2) return
+    var idx = 0
+    for (var i = 0; i < card.agents.length; i++) {
+      if (card.agents[i].id === card.agentId) { idx = i; break }
+    }
+    var next = card.agents[(idx + 1) % card.agents.length]
+    card.pickAgent(next.id)
+    card.focusField()
   }
 
   // Built on the first open, after the panel has asked for focus.
@@ -88,50 +74,80 @@ FocusScope {
     width: card.width
     spacing: Style.space(10)
 
-    // ── which chat ───────────────────────────────────────────────────
-    Flow {
+    // ── agent chips & open window ────────────────────────────────────
+    Item {
       width: parent.width
-      spacing: Style.space(4)
-      Repeater {
-        model: card.providers
-        delegate: Rectangle {
-          id: chip
-          required property var modelData
-          readonly property bool chosen: modelData.id === card.providerId
-          height: Style.space(26)
-          width: chipText.implicitWidth + Style.space(20)
-          radius: height / 2
-          color: chosen ? card.accent
-            : Qt.rgba(card.ink.r, card.ink.g, card.ink.b, chipTap.pressed ? 0.20 : chipHover.hovered ? 0.14 : 0.07)
-          scale: chipTap.pressed ? 0.95 : 1
-          Behavior on color { ColorAnimation { duration: Style.duration(140) } }
-          Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
-          Text {
-            id: chipText
-            anchors.centerIn: parent
-            text: chip.modelData.name
-            color: chip.chosen ? card.onAccent : card.ink
-            font.family: card.fontName
-            font.pixelSize: Style.font.bodySmall
-            font.weight: chip.chosen ? Font.DemiBold : Font.Normal
+      height: Style.space(26)
+
+      Row {
+        id: chips
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(6)
+        Repeater {
+          model: card.agents
+          delegate: Rectangle {
+            id: chip
+            required property var modelData
+            readonly property bool chosen: modelData.id === card.agentId
+            height: Style.space(26)
+            width: chipText.implicitWidth + Style.space(20)
+            radius: height / 2
+            color: chosen ? card.accent
+              : Qt.rgba(card.ink.r, card.ink.g, card.ink.b, chipTap.pressed ? 0.20 : chipHover.hovered ? 0.14 : 0.07)
+            scale: chipTap.pressed ? 0.95 : 1
+            Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+            Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+            Text {
+              id: chipText
+              anchors.centerIn: parent
+              text: chip.modelData.name
+              color: chip.chosen ? card.onAccent : card.ink
+              font.family: card.fontName
+              font.pixelSize: Style.font.bodySmall
+              font.weight: chip.chosen ? Font.DemiBold : Font.Normal
+            }
+            HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler {
+              id: chipTap
+              onTapped: { card.pickAgent(chip.modelData.id); card.focusField() }
+            }
           }
-          HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
-          TapHandler {
-            id: chipTap
-            onTapped: { card.pickProvider(chip.modelData.id); card.focusField() }
-          }
+        }
+      }
+
+      Rectangle {
+        id: openBtn
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        height: Style.space(26)
+        width: openLabel.implicitWidth + Style.space(18)
+        radius: height / 2
+        color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, openTap.pressed ? 0.20 : openHover.hovered ? 0.14 : 0.07)
+        scale: openTap.pressed ? 0.95 : 1
+        Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+        Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+        Text {
+          id: openLabel
+          anchors.centerIn: parent
+          text: "\u{F03CC}  Open"
+          color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, openHover.hovered ? 0.95 : 0.72)
+          font.family: card.fontName
+          font.pixelSize: Style.font.bodySmall
+        }
+        HoverHandler { id: openHover; cursorShape: Qt.PointingHandCursor }
+        TapHandler {
+          id: openTap
+          onTapped: card.openAgentWindow(card.agentId)
         }
       }
     }
 
-    // ── the question ─────────────────────────────────────────────────
+    // ── auto-focused prompt box (ready for typing or native dictation) ─
     Rectangle {
       id: box
       width: parent.width
-      // Room for the thumbnails; it opens smoothly when the first one lands.
-      property real stripHeight: card.hasPictures ? Style.space(52) + Style.space(10) : 0
-      Behavior on stripHeight { NumberAnimation { duration: Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
-      height: stripHeight + Math.min(Math.max(field.implicitHeight, Style.space(44)), Style.space(150))
+      height: Math.min(Math.max(field.implicitHeight, Style.space(44)), Style.space(150))
       radius: Style.cornerRadius
       color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, field.activeFocus ? 0.10 : 0.06)
       border.width: Math.max(1, Style.space(1))
@@ -140,23 +156,9 @@ FocusScope {
       Behavior on color { ColorAnimation { duration: Style.duration(140) } }
       Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
 
-      // The pasted pictures, as small rounded thumbnails.
-      Row {
-        id: strip
-        x: Style.space(10)
-        y: Style.space(10)
-        spacing: Style.space(6)
-        visible: card.hasPictures
-        Repeater {
-          model: card.pictures
-          delegate: Thumb {}
-        }
-      }
-
       Flickable {
         id: scroller
         anchors.fill: parent
-        anchors.topMargin: box.stripHeight
         contentWidth: width
         contentHeight: field.implicitHeight
         clip: true
@@ -171,9 +173,7 @@ FocusScope {
           color: card.ink
           selectionColor: Qt.rgba(card.accent.r, card.accent.g, card.accent.b, 0.35)
           selectedTextColor: card.ink
-          placeholderText: card.listening ? "Listening… speak your question"
-            : card.hasPictures ? "Ask " + card.current.full + " about " + (card.pictures.length > 1 ? "these" : "this")
-            : "Ask " + card.current.full + " anything"
+          placeholderText: "Dictate or ask " + card.current.full + "…"
           placeholderTextColor: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.45)
           font.family: card.fontName
           font.pixelSize: Style.font.body
@@ -184,14 +184,14 @@ FocusScope {
           background: null
 
           Keys.onPressed: function(event) {
-            if (event.matches(StandardKey.Paste)) {
-              card.pasteRequested()
-              event.accepted = true
-            } else if (event.key === Qt.Key_Escape) {
+            if (event.key === Qt.Key_Escape) {
               card.closeRequested()
               event.accepted = true
             } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
               card.submit()
+              event.accepted = true
+            } else if ((event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) && (event.modifiers & Qt.ControlModifier)) {
+              card.cycleAgent()
               event.accepted = true
             } else if (event.key === Qt.Key_Up && (field.text === "" || card.recall >= 0) && card.history.length > 0) {
               card.recall = Math.min(card.recall + 1, card.history.length - 1)
@@ -209,142 +209,42 @@ FocusScope {
       }
     }
 
-    // ── mic, hint, send ──────────────────────────────────────────────
+    // ── voice toggle, hint, send ─────────────────────────────────────
     Item {
       width: parent.width
       height: Style.space(32)
 
       RoundButton {
-        id: mic
+        id: voiceBtn
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        glyph: card.listening ? "\u{F04DB}" : "\u{F036C}"
-        lit: card.listening
-        onPicked: { card.toggleDictation(); card.focusField() }
+        glyph: card.voice ? "\u{F057E}" : "\u{F0581}"
+        lit: card.voice
+        onPicked: { card.toggleVoice(); card.focusField() }
       }
 
       Text {
-        anchors.left: mic.right
+        anchors.left: voiceBtn.right
         anchors.leftMargin: Style.space(10)
-        anchors.right: send.left
+        anchors.right: sendBtn.left
         anchors.rightMargin: Style.space(10)
         anchors.verticalCenter: parent.verticalCenter
         elide: Text.ElideRight
         color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.5)
         font.family: card.fontName
         font.pixelSize: Style.font.bodySmall
-        text: card.note !== "" ? card.note
-          : card.listening ? "Listening · click the mic or press Alt+Space to stop"
-          : !card.dictationReady ? "Click the mic to set up dictation"
-          : card.hasPictures ? "Enter to ask · Ctrl+V adds another picture"
-          : "Enter to ask · Ctrl+V pastes a screenshot"
+        text: (card.voice ? "Voice on" : "Silent") + " · Enter to send"
       }
 
       RoundButton {
-        id: send
+        id: sendBtn
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         glyph: "\u{F048A}"
-        lit: card.canAsk
-        enabled: card.canAsk
-        opacity: card.canAsk ? 1 : 0.45
+        lit: card.canSend
+        enabled: card.canSend
+        opacity: card.canSend ? 1 : 0.45
         onPicked: card.submit()
-      }
-    }
-  }
-
-  // One pasted picture: a rounded thumbnail that eases in, with a × to take
-  // it out on hover.
-  component Thumb: Item {
-    id: thumb
-    required property var modelData
-    readonly property int size: Style.space(52)
-    width: size
-    height: size
-    opacity: 0
-    scale: 0.85
-    Component.onCompleted: { opacity = 1; scale = 1 }
-    Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
-    Behavior on scale { NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
-
-    Image {
-      id: pic
-      anchors.fill: parent
-      source: "file://" + thumb.modelData
-      // Fixed, so the picture is read once at thumbnail size.
-      sourceSize: Qt.size(thumb.size * 2, thumb.size * 2)
-      fillMode: Image.PreserveAspectCrop
-      asynchronous: true
-      cache: false
-      smooth: true
-      mipmap: true
-      visible: false
-      layer.enabled: true; layer.smooth: true
-    }
-    Rectangle {
-      id: picMask
-      anchors.fill: parent
-      radius: Math.max(Style.space(8), Style.cornerRadius * 0.75)
-      visible: false
-      layer.enabled: true; layer.smooth: true
-    }
-    MultiEffect {
-      anchors.fill: parent
-      source: pic
-      maskEnabled: true
-      maskSource: picMask
-      maskThresholdMin: 0.5
-      maskSpreadAtMin: 1.0
-      visible: pic.status === Image.Ready
-    }
-    // While it loads (or if it can't be read): a soft tile with a picture glyph.
-    Rectangle {
-      anchors.fill: parent
-      radius: picMask.radius
-      visible: pic.status !== Image.Ready
-      color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.08)
-      Text {
-        anchors.centerIn: parent
-        text: "\u{F02E9}"
-        color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.5)
-        font.family: card.fontName
-        font.pixelSize: Style.font.body
-      }
-    }
-    // A hairline edge so a light screenshot doesn't melt into the glass.
-    Rectangle {
-      anchors.fill: parent
-      radius: picMask.radius
-      color: "transparent"
-      border.width: Math.max(1, Style.space(1))
-      border.color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.14)
-    }
-
-    HoverHandler { id: thumbHover }
-
-    Rectangle {
-      id: remove
-      width: Style.space(20)
-      height: width
-      radius: width / 2
-      anchors.top: parent.top
-      anchors.right: parent.right
-      anchors.margins: Style.space(3)
-      color: Qt.rgba(0.06, 0.06, 0.08, removeTap.pressed ? 0.92 : 0.72)
-      opacity: thumbHover.hovered ? 1 : 0
-      visible: opacity > 0
-      Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
-      Text {
-        anchors.centerIn: parent
-        text: "\u{F0156}"
-        color: Qt.rgba(1, 1, 1, 0.95)
-        font.family: card.fontName
-        font.pixelSize: Style.font.bodySmall
-      }
-      HoverHandler { cursorShape: Qt.PointingHandCursor }
-      TapHandler {
-        id: removeTap
-        onTapped: { card.removePicture(thumb.modelData); card.focusField() }
       }
     }
   }
