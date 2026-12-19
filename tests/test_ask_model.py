@@ -25,7 +25,7 @@ class AskModelTest(unittest.TestCase):
     def test_gemini_and_claude_are_offered_gemini_first(self):
         self.assertEqual(call("agentIds"), ["gemini", "claude"])
         self.assertEqual(call("agent", "nonsense")["id"], "gemini")
-        self.assertEqual(call("pick", None, call("shown", None), None), "gemini")
+        self.assertEqual(call("pick", None, call("shown", None)), "gemini")
         # A choice saved by the older browser-window box still means Claude.
         self.assertEqual(call("agent", "duet")["id"], "claude")
         self.assertEqual([a["id"] for a in call("shown", ["duet", "gemini", "duet"])], ["claude", "gemini"])
@@ -37,15 +37,17 @@ class AskModelTest(unittest.TestCase):
         self.assertEqual(call("command", "claude", "hi", False), ["ask", "--agent", "claude", "--", "hi"])
         self.assertIsNone(call("command", "claude", "   ", True))
 
-    def test_pick_prefers_an_agent_that_is_set_up(self):
+    def test_pick_keeps_your_agent_even_before_it_is_set_up(self):
         offered = call("shown", None)
-        ready = {"agents": {"claude": {"ready": True}, "gemini": {"ready": False}}}
-        self.assertEqual(call("pick", "gemini", offered, None), "gemini")
-        self.assertEqual(call("pick", "gemini", offered, ready), "claude")
-        self.assertEqual(call("pick", "claude", offered, ready), "claude")
-        none = {"agents": {"claude": {"ready": False}, "gemini": {"ready": False}}}
-        self.assertEqual(call("pick", "gemini", offered, none), "gemini")
+        self.assertEqual(call("pick", "gemini", offered), "gemini")
+        self.assertEqual(call("pick", "claude", offered), "claude")
+        self.assertEqual(call("pick", "duet", offered), "claude")
+        self.assertEqual(call("pick", "nope", offered), "gemini")
+        self.assertEqual(call("pick", "gemini", call("shown", ["claude"])), "claude")
+        # Not set up: the box shows its setup, it doesn't swap agents.
+        none = {"agents": {"claude": {"ready": True}, "gemini": {"ready": False}}}
         self.assertFalse(call("ready", "gemini", none))
+        self.assertTrue(call("ready", "claude", none))
         self.assertTrue(call("ready", "gemini", None))
 
     def test_answer_streams_into_the_conversation(self):
