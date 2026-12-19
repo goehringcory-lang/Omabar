@@ -22,65 +22,59 @@ def call(fn, *args):
 
 @unittest.skipUnless(NODE, "node is not installed")
 class AskModelTest(unittest.TestCase):
-    def test_gemini_agent_is_default_and_uses_agent_url(self):
-        self.assertEqual(call("agentIds"), ["gemini", "duet"])
-        plan = call("plan", "gemini", "  check my calendar\nfor tomorrow  ")
-        self.assertEqual(plan["id"], "gemini")
-        self.assertEqual(plan["name"], "Gemini Agent")
-        self.assertEqual(plan["title"], "Gemini")
-        self.assertEqual(plan["url"], "https://gemini.google.com/agent")
-        self.assertEqual(plan["classMatch"], "gemini.google.com__agent")
-        self.assertEqual(plan["question"], "check my calendar\nfor tomorrow")
-        self.assertTrue(plan["voice"])
+    def test_claude_and_gemini_are_offered_claude_first(self):
+        self.assertEqual(call("agentIds"), ["claude", "gemini"])
+        self.assertEqual(call("agent", "nonsense")["id"], "claude")
+        # A choice saved by the older browser-window box still means Claude.
+        self.assertEqual(call("agent", "duet")["id"], "claude")
+        self.assertEqual([a["id"] for a in call("shown", ["duet", "gemini", "duet"])], ["claude", "gemini"])
+        self.assertEqual([a["id"] for a in call("shown", ["nope"])], ["claude", "gemini"])
 
-    def test_duet_uses_claude_duet_url_and_class_match(self):
-        plan = call("plan", "duet", "draft a reply", None, False)
-        self.assertEqual(plan["id"], "duet")
-        self.assertEqual(plan["name"], "Claude Duet")
-        self.assertEqual(plan["title"], "Claude")
-        self.assertEqual(plan["url"], "https://claude.ai/duet")
-        self.assertEqual(plan["classMatch"], "claude.ai__duet")
-        self.assertEqual(plan["question"], "draft a reply")
-        self.assertFalse(plan["voice"])
+    def test_command_asks_the_helper_and_never_a_browser(self):
+        self.assertEqual(call("command", "gemini", "  what's up\r\nnext?  ", True),
+                         ["ask", "--agent", "gemini", "--voice", "--", "what's up\nnext?"])
+        self.assertEqual(call("command", "claude", "hi", False), ["ask", "--agent", "claude", "--", "hi"])
+        self.assertIsNone(call("command", "claude", "   ", True))
 
-    def test_open_plan_opens_window_without_prompt(self):
-        opened = call("openPlan", "gemini", None, True)
-        self.assertEqual(opened["url"], "https://gemini.google.com/agent")
-        self.assertEqual(opened["classMatch"], "gemini.google.com__agent")
-        self.assertTrue(opened["voice"])
-        self.assertNotIn("question", opened)
+    def test_pick_prefers_an_agent_that_is_set_up(self):
+        offered = call("shown", None)
+        ready = {"agents": {"claude": {"ready": True}, "gemini": {"ready": False}}}
+        self.assertEqual(call("pick", "gemini", offered, None), "gemini")
+        self.assertEqual(call("pick", "gemini", offered, ready), "claude")
+        self.assertEqual(call("pick", "claude", offered, ready), "claude")
+        none = {"agents": {"claude": {"ready": False}, "gemini": {"ready": False}}}
+        self.assertEqual(call("pick", "gemini", offered, none), "gemini")
+        self.assertFalse(call("ready", "gemini", none))
+        self.assertTrue(call("ready", "gemini", None))
 
-    def test_links_setting_overrides_url_and_updates_class_match(self):
-        plan = call("plan", "duet", "hi", {"duet": "https://claude.ai/duet/team"})
-        self.assertEqual(plan["url"], "https://claude.ai/duet/team")
-        self.assertEqual(plan["classMatch"], "claude.ai__duet_team")
-        # Only https links are accepted.
-        bad = call("plan", "duet", "hi", {"duet": "javascript:alert(1)"})
-        self.assertEqual(bad["url"], "https://claude.ai/duet")
-        self.assertEqual(bad["classMatch"], "claude.ai__duet")
+    def test_answer_streams_into_the_conversation(self):
+        messages = call("begin", [], " hello ")
+        self.assertEqual(messages, [{"role": "user", "text": "hello"}, {"role": "agent", "text": ""}])
+        step = call("apply", messages, json.dumps({"t": "delta", "text": "Hi "}))
+        step = call("apply", step["messages"], json.dumps({"t": "delta", "text": "there."}))
+        self.assertEqual(step["messages"][-1], {"role": "agent", "text": "Hi there."})
+        self.assertFalse(step["done"])
+        self.assertIsNone(step["speaking"])
+        self.assertTrue(call("apply", step["messages"], json.dumps({"t": "speak", "on": True}))["speaking"])
+        self.assertFalse(call("apply", step["messages"], json.dumps({"t": "speak", "on": False}))["speaking"])
+        self.assertTrue(call("apply", step["messages"], json.dumps({"t": "done"}))["done"])
+        # Anything that isn't one of the helper's lines changes nothing.
+        self.assertEqual(call("apply", step["messages"], "not json")["messages"], step["messages"])
 
-    def test_class_match_handles_root_and_trailing_slashes(self):
-        self.assertEqual(call("classMatch", "https://gemini.google.com/agent/"), "gemini.google.com__agent")
-        self.assertEqual(call("classMatch", "https://claude.ai/"), "claude.ai__")
-        self.assertEqual(call("classMatch", "http://insecure.example/"), "")
+    def test_error_replaces_the_empty_answer_and_offers_setup(self):
+        messages = call("begin", [], "hello")
+        step = call("apply", messages, json.dumps({"t": "error", "text": "Gemini needs an API key.", "setup": True}))
+        self.assertEqual(step["messages"], [
+            {"role": "user", "text": "hello"},
+            {"role": "error", "text": "Gemini needs an API key.", "setup": True},
+        ])
+        self.assertTrue(step["done"])
+        self.assertEqual(call("settle", messages), [{"role": "user", "text": "hello"}])
 
-    def test_empty_prompt_plans_nothing(self):
-        self.assertIsNone(call("plan", "gemini", "   \r\n "))
-
-    def test_unknown_agent_falls_back_to_gemini(self):
-        self.assertEqual(call("agent", "claude")["id"], "gemini")
-        self.assertEqual(call("agent", "nope")["id"], "gemini")
-
-    def test_shown_follows_setting_order_and_ignores_unknown(self):
-        ids = [a["id"] for a in call("shown", ["Duet", "chatgpt", "gemini", "duet"])]
-        self.assertEqual(ids, ["duet", "gemini"])
-        self.assertEqual([a["id"] for a in call("shown", [])], ["gemini", "duet"])
-        self.assertEqual([a["id"] for a in call("shown", ["claude", "grok"])], ["gemini", "duet"])
-
-    def test_history_newest_first_without_repeats(self):
-        h = call("remember", ["b", "a"], " a ", 20)
-        self.assertEqual(h, ["a", "b"])
-        self.assertEqual(len(call("remember", [str(i) for i in range(30)], "new", 20)), 20)
+    def test_remember_keeps_recent_prompts_without_repeats(self):
+        self.assertEqual(call("remember", ["b", "a"], " a ", 20), ["a", "b"])
+        self.assertEqual(call("remember", ["b", "a"], "c", 2), ["c", "b"])
+        self.assertEqual(call("remember", ["a"], "  ", 20), ["a"])
 
 
 if __name__ == "__main__":
