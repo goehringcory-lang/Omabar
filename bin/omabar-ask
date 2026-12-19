@@ -1,50 +1,28 @@
 #!/bin/bash
-# Asks a chat site a question for the bar's assistant (modules/OmabarAsk.qml).
+# Opens and talks to Gemini Agent or Claude Duet for the bar's agent box
+# (modules/OmabarAsk.qml).
 #
-#   omabar-ask <mode> <url> <title> <name> <question> [settle-ms] [upload-ms] [picture...]
+#   omabar-ask send  <url> <class-match> <title> <name> <question> [settle-ms] [width] [height] [voice] [bar-pos]
+#   omabar-ask open  <url> <class-match> <title> <name> [width] [height] [voice] [bar-pos]
+#   omabar-ask audio <title> <on|off>
 #
-# Opens <url> in the default browser, then, for sites with no link that sends
-# a question by itself, asks it the way you would:
-#   link   the link sends the question; nothing more to do (ChatGPT, Grok)
-#   enter  the link fills the question in; press Enter (Claude)
-#   paste  paste the question into the chat box and press Enter (Gemini,
-#          Claude Duet, ChatGPT Dot, any question too long for a link, and
-#          any question with pictures)
+# Launches <url> (https://gemini.google.com/agent or https://claude.ai/duet)
+# as a compact floating webapp window positioned under the bar via
+# omarchy-launch-webapp (using your existing signed-in browser profile), or
+# reuses the agent's already-open webapp window without creating duplicates.
 #
-# Pictures (screenshots or photos pasted into the box, saved by
-# bin/omabar-ask-image) are pasted into the chat box one by one before the
-# question, then the site gets [upload-ms] (default 3000) to upload them
-# before Enter is pressed. Once asked, the saved pictures are removed.
+# In "send" mode, once the agent window is focused and ready, the prompt is
+# pasted into its input box and Enter is pressed while preserving your
+# clipboard. Keys are never sent to another window; if you switch away or the
+# page doesn't come up in time, the prompt is copied to your clipboard with a
+# notice.
 #
-# Keys are only sent once the focused window's title names the site (<title>,
-# e.g. "Gemini") and the page has had [settle-ms] (default 2500) to load, so
-# they never land in another app. If the page doesn't come up in time, the
-# question is left on the clipboard with a notice to paste it.
+# Voice mode ("on" or "off") unmutes or mutes matching browser audio streams
+# for the agent via pactl so the webpage's native voice output can be toggled
+# straight from the bar.
 
-mode=$1
-url=$2
-title=$3
-name=$4
-question=$5
-settle_ms=${6:-2500}
-upload_ms=${7:-3000}
-pictures=("${@:8}")
-
-# Only pictures that are really there.
-kept=()
-for picture in "${pictures[@]}"; do
-  [[ -f $picture && -s $picture ]] && kept+=("$picture")
-done
-pictures=("${kept[@]}")
-
-if [[ -z $url || (-z $question && ${#pictures[@]} -eq 0) ]]; then
-  echo "Usage: omabar-ask <link|enter|paste> <url> <title> <name> <question> [settle-ms] [upload-ms] [picture...]" >&2
-  exit 1
-fi
-[[ $settle_ms =~ ^[0-9]+$ ]] || settle_ms=2500
-[[ $upload_ms =~ ^[0-9]+$ ]] || upload_ms=3000
-# Pictures can only be pasted in.
-((${#pictures[@]})) && mode=paste
+action=$1
+shift || true
 
 notify() {
   omarchy-notification-send -g $'\U000F0674' "$1" "$2" 2>/dev/null || notify-send "$1" "$2" 2>/dev/null || true
@@ -54,123 +32,313 @@ seconds() {
   printf "%d.%03d" $(($1 / 1000)) $(($1 % 1000))
 }
 
-mime_for() {
-  case ${1,,} in
-    *.jpg | *.jpeg) echo image/jpeg ;;
-    *.webp) echo image/webp ;;
-    *.gif) echo image/gif ;;
-    *) echo image/png ;;
-  esac
+apply_audio() {
+  local title_lc=${1,,} state=${2:-on} mute id
+  [[ -n $title_lc ]] || return 0
+  command -v pactl >/dev/null 2>&1 || return 0
+  [[ $state == "off" ]] && mute=1 || mute=0
+  while IFS= read -r id; do
+    [[ -n $id ]] && pactl set-sink-input-mute "$id" "$mute" >/dev/null 2>&1 || true
+  done < <(
+    pactl list sink-inputs 2>/dev/null | awk -v needle="$title_lc" '
+      /^Sink Input #[0-9]+/ { id = substr($3, 2); next }
+      /media\.name =/ {
+        if (id != "" && index(tolower($0), needle) > 0) {
+          print id
+          id = ""
+        }
+      }
+    '
+  )
 }
 
-leave_on_clipboard() {
-  if ((${#pictures[@]})); then
-    # The pictures stay where they were saved, so they can be added by hand.
-    if [[ -n $question ]]; then
-      printf "%s" "$question" | wl-copy
-      notify "Question copied for $name" "$1 Paste it with Ctrl+V, then add your pictures from ${pictures[0]%/*}."
-    else
-      wl-copy --type "$(mime_for "${pictures[0]}")" <"${pictures[0]}"
-      notify "Picture copied for $name" "$1 Paste it with Ctrl+V."
-    fi
-    return
+if [[ $action == "audio" ]]; then
+  title=$1
+  voice=${2:-on}
+  if [[ -z $title ]]; then
+    echo "Usage: omabar-ask audio <title> <on|off>" >&2
+    exit 1
   fi
-  printf "%s" "$question" | wl-copy
-  notify "Question copied for $name" "$1 Paste it with Ctrl+V."
-}
-
-forget_pictures() {
-  local picture
-  for picture in "${pictures[@]}"; do
-    "${BASH_SOURCE[0]%/*}/omabar-ask-image" drop "$picture" 2>/dev/null || true
-  done
-}
-
-focused_title() {
-  hyprctl activewindow -j 2>/dev/null | jq -r '.title // ""' 2>/dev/null
-}
-
-site_focused() {
-  local now
-  now=$(focused_title)
-  [[ ${now,,} == *"${title,,}"* ]]
-}
-
-if ! omarchy-launch-browser "$url"; then
-  xdg-open "$url" || exit 1
-fi
-
-if [[ $mode == "link" ]]; then
+  apply_audio "$title" "$voice"
   exit 0
 fi
 
-if [[ $mode == "paste" ]] && omarchy-cmd-missing wtype 2>/dev/null; then
+case $action in
+  send)
+    url=$1
+    class_match=$2
+    title=$3
+    name=$4
+    question=$5
+    settle_ms=${6:-2500}
+    win_width=${7:-460}
+    win_height=${8:-640}
+    voice=${9:-on}
+    bar_pos=${10:-top}
+    if [[ -z $url || -z $question ]]; then
+      echo "Usage: omabar-ask send <url> <class-match> <title> <name> <question> [settle-ms] [width] [height] [voice] [bar-pos]" >&2
+      exit 1
+    fi
+    ;;
+  open)
+    url=$1
+    class_match=$2
+    title=$3
+    name=$4
+    question=""
+    settle_ms=0
+    win_width=${5:-460}
+    win_height=${6:-640}
+    voice=${7:-on}
+    bar_pos=${8:-top}
+    if [[ -z $url ]]; then
+      echo "Usage: omabar-ask open <url> <class-match> <title> <name> [width] [height] [voice] [bar-pos]" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Usage: omabar-ask <send|open|audio> ..." >&2
+    exit 1
+    ;;
+esac
+
+[[ $settle_ms =~ ^[0-9]+$ ]] || settle_ms=2500
+[[ $win_width =~ ^[0-9]+$ ]] || win_width=460
+[[ $win_height =~ ^[0-9]+$ ]] || win_height=640
+((win_width < 340)) && win_width=340
+((win_height < 360)) && win_height=360
+
+leave_on_clipboard() {
+  printf "%s" "$question" | wl-copy
+  notify "Prompt copied for $name" "$1 Paste it with Ctrl+V."
+}
+
+active_window_address() {
+  hyprctl activewindow -j 2>/dev/null | jq -r '.address // ""' 2>/dev/null
+}
+
+active_window_title() {
+  hyprctl activewindow -j 2>/dev/null | jq -r '.title // ""' 2>/dev/null
+}
+
+active_workspace_id() {
+  hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // ""' 2>/dev/null
+}
+
+list_client_addresses() {
+  hyprctl clients -j 2>/dev/null | jq -r '.[].address // empty' 2>/dev/null
+}
+
+# Match the dedicated Chromium/Brave/Vivaldi --app=<url> window for this agent,
+# never a regular full browser window.
+find_agent_window() {
+  local needle=${1,,}
+  [[ -n $needle ]] || return 0
+  hyprctl clients -j 2>/dev/null | jq -r --arg m "$needle" '
+    map(select(
+      ((.class // "" | ascii_downcase) | contains($m)) or
+      ((.initialClass // "" | ascii_downcase) | contains($m))
+    )) | first | .address // ""
+  ' 2>/dev/null
+}
+
+# Fallback for a newly spawned webapp window whose browser class didn't follow
+# Chromium's standard host__path pattern.
+find_new_titled_window() {
+  local before_list=$1 needle=${2,,}
+  [[ -n $needle ]] || return 0
+  hyprctl clients -j 2>/dev/null | jq -r --arg before "$before_list" --arg t "$needle" '
+    ($before | split("\n") | map(select(length > 0))) as $seen |
+    map(select(
+      (.address as $a | ($seen | index($a)) == null) and
+      ((.title // "" | ascii_downcase) | contains($t))
+    )) | first | .address // ""
+  ' 2>/dev/null
+}
+
+window_state() {
+  local addr=$1
+  hyprctl clients -j 2>/dev/null | jq -r --arg a "$addr" '
+    map(select(.address == $a)) | first |
+    [(.workspace.id // "" | tostring), (if .floating then "1" else "0" end)] | @tsv
+  ' 2>/dev/null
+}
+
+window_geometry() {
+  local req_w=$1 req_h=$2 pos=$3
+  hyprctl monitors -j 2>/dev/null | jq -r \
+    --argjson rw "$req_w" --argjson rh "$req_h" --arg pos "$pos" '
+    (map(select(.focused == true)) | first // .[0]) // empty |
+    ((.scale // 1) | if . <= 0 then 1 else . end) as $s |
+    (.transform // 0) as $tr |
+    (if ($tr == 1 or $tr == 3 or $tr == 5 or $tr == 7) then (.height / $s) else (.width / $s) end | floor) as $mw |
+    (if ($tr == 1 or $tr == 3 or $tr == 5 or $tr == 7) then (.width / $s) else (.height / $s) end | floor) as $mh |
+    (.x // 0 | floor) as $mx |
+    (.y // 0 | floor) as $my |
+    (.reserved // [0, 0, 0, 0]) as $r |
+    ($r[0] // 0 | floor) as $rl |
+    ($r[1] // 0 | floor) as $rt |
+    ($r[2] // 0 | floor) as $rr |
+    ($r[3] // 0 | floor) as $rb |
+    ([ $rw, ([ $mw - $rl - $rr - 24, 300 ] | max) ] | min | floor) as $w |
+    ([ $rh, ([ $mh - $rt - $rb - 32, 320 ] | max) ] | min | floor) as $h |
+    (if $pos == "bottom" then
+       [ $mx + $rl + (($mw - $rl - $rr - $w) / 2 | floor),
+         $my + $mh - ([ $rb, 44 ] | max) - $h - 12 ]
+     elif $pos == "left" then
+       [ $mx + ([ $rl, 44 ] | max) + 12,
+         $my + (($mh - $h) / 2 | floor) ]
+     elif $pos == "right" then
+       [ $mx + $mw - ([ $rr, 44 ] | max) - $w - 12,
+         $my + (($mh - $h) / 2 | floor) ]
+     else
+       [ $mx + $rl + (($mw - $rl - $rr - $w) / 2 | floor),
+         $my + ([ $rt, 44 ] | max) + 12 ]
+     end) as $xy |
+    "\($w) \($h) \($xy[0]) \($xy[1])"
+  ' 2>/dev/null
+}
+
+dock_window() {
+  local addr=$1 width=$2 height=$3 pos=$4
+  local geom w h x y
+  hyprctl dispatch setfloating "address:$addr" >/dev/null 2>&1 || true
+  geom=$(window_geometry "$width" "$height" "$pos")
+  if [[ -n $geom ]]; then
+    read -r w h x y <<<"$geom"
+    hyprctl dispatch resizewindowpixel "exact $w $h,address:$addr" >/dev/null 2>&1 || true
+    hyprctl dispatch movewindowpixel "exact $x $y,address:$addr" >/dev/null 2>&1 || true
+  fi
+  hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch alterzorder "top,address:$addr" >/dev/null 2>&1 || true
+}
+
+target_focused() {
+  local addr=$1 expected_title=$2 now
+  if [[ -n $addr ]]; then
+    now=$(active_window_address)
+    if [[ -n $now ]]; then
+      [[ $now == "$addr" ]]
+      return
+    fi
+  fi
+  now=$(active_window_title)
+  [[ -n $expected_title && ${now,,} == *"${expected_title,,}"* ]]
+}
+
+# ── find or launch the floating agent webapp window ──────────────────────
+wait_ticks=${OMABAR_ASK_WAIT_TICKS:-100}
+addr=$(find_agent_window "$class_match")
+reused=0
+webapp=0
+
+if [[ -n $addr ]]; then
+  reused=1
+  webapp=1
+  active_ws=$(active_workspace_id)
+  win_ws=""
+  win_floating="0"
+  state=$(window_state "$addr")
+  if [[ -n $state ]]; then
+    IFS=$'\t' read -r win_ws win_floating <<<"$state"
+  fi
+  if [[ -n $active_ws && -n $win_ws && $win_ws != "$active_ws" ]]; then
+    hyprctl dispatch movetoworkspacesilent "$active_ws,address:$addr" >/dev/null 2>&1 || true
+    dock_window "$addr" "$win_width" "$win_height" "$bar_pos"
+  elif [[ $win_floating != "1" ]]; then
+    dock_window "$addr" "$win_width" "$win_height" "$bar_pos"
+  else
+    hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+    hyprctl dispatch alterzorder "top,address:$addr" >/dev/null 2>&1 || true
+  fi
+else
+  before_addrs=$(list_client_addresses)
+  if command -v omarchy-launch-webapp >/dev/null 2>&1 && omarchy-launch-webapp "$url"; then
+    webapp=1
+  elif command -v omarchy-launch-browser >/dev/null 2>&1 && omarchy-launch-browser "$url"; then
+    webapp=0
+  else
+    xdg-open "$url" || exit 1
+    webapp=0
+  fi
+
+  if ((webapp)); then
+    for ((i = 0; i < wait_ticks; i++)); do
+      addr=$(find_agent_window "$class_match")
+      [[ -n $addr ]] || addr=$(find_new_titled_window "$before_addrs" "$title")
+      [[ -n $addr ]] && break
+      sleep 0.2
+    done
+    if [[ -n $addr ]]; then
+      dock_window "$addr" "$win_width" "$win_height" "$bar_pos"
+    fi
+  fi
+fi
+
+apply_audio "$title" "$voice"
+
+if [[ $action == "open" ]]; then
+  exit 0
+fi
+
+# ── send the prompt into the focused agent window ────────────────────────
+if ! command -v wtype >/dev/null 2>&1; then
   leave_on_clipboard "wtype isn't installed, so it couldn't be typed in."
   exit 0
 fi
 
-# Wait up to 20 seconds for the site to be the focused window.
-wait_ticks=${OMABAR_ASK_WAIT_TICKS:-100}
 for ((i = 0; i < wait_ticks; i++)); do
-  site_focused && break
+  target_focused "$addr" "$title" && break
   sleep 0.2
 done
-if ! site_focused; then
-  [[ $mode == "paste" ]] && leave_on_clipboard "$name took too long to open."
+
+if ! target_focused "$addr" "$title"; then
+  leave_on_clipboard "$name took too long to open."
   exit 0
 fi
 
-# Let the page finish loading and put the cursor in its chat box.
-sleep "$(seconds "$settle_ms")"
+# A freshly launched webapp needs time to load the page and focus its prompt
+# box; a reused window is already loaded.
+if ((reused)); then
+  sleep 0.15
+elif ((settle_ms > 0)); then
+  sleep "$(seconds "$settle_ms")"
+fi
 
-if ! site_focused; then
+if ! target_focused "$addr" "$title"; then
   # You switched away while it loaded; never type into another window.
-  [[ $mode == "paste" ]] && leave_on_clipboard "You switched windows before it could be asked."
+  leave_on_clipboard "You switched windows before it could be sent."
   exit 0
 fi
 
-if [[ $mode == "paste" ]]; then
-  # Borrow the clipboard for the paste and give back what was on it,
-  # text or picture.
-  saved_type=$(wl-paste --list-types 2>/dev/null | grep -m1 -E '^(text/plain|image/(png|jpeg|webp|gif))' || true)
-  saved=$(mktemp "${TMPDIR:-/tmp}/omabar-clip.XXXXXX")
-  chmod 600 "$saved"
-  [[ -n $saved_type ]] && wl-paste --no-newline --type "$saved_type" >"$saved" 2>/dev/null
+# Borrow the clipboard for the paste and restore whatever was on it.
+saved_type=$(wl-paste --list-types 2>/dev/null | grep -m1 -E '^(text/plain|image/(png|jpeg|webp|gif))' || true)
+saved=$(mktemp "${TMPDIR:-/tmp}/omabar-clip.XXXXXX")
+chmod 600 "$saved"
+[[ -n $saved_type ]] && wl-paste --no-newline --type "$saved_type" >"$saved" 2>/dev/null
 
-  for picture in "${pictures[@]}"; do
-    wl-copy --type "$(mime_for "$picture")" <"$picture"
-    sleep 0.2
-    if ! site_focused; then break; fi
-    wtype -M ctrl -k v -m ctrl
-    sleep 0.8
-  done
-  if [[ -n $question ]] && site_focused; then
-    printf "%s" "$question" | wl-copy
-    sleep 0.15
-    wtype -M ctrl -k v -m ctrl
-  fi
-  if ((${#pictures[@]})); then
-    # Give the site time to upload the pictures; Enter does nothing until
-    # they are in.
-    sleep "$(seconds "$upload_ms")"
-  else
-    sleep 0.4
-  fi
-  if site_focused; then
-    wtype -k Return
-  else
-    notify "Not sent to $name" "You switched windows, so it was filled in but not sent. Press Enter there to ask."
-  fi
-  sleep 0.5
-  if [[ -n $saved_type ]]; then
-    if [[ $saved_type == text/plain* ]]; then
-      wl-copy <"$saved"
-    else
-      wl-copy --type "$saved_type" <"$saved"
-    fi
-  fi
-  rm -f -- "$saved"
-  forget_pictures
-else
-  wtype -k Return
+printf "%s" "$question" | wl-copy
+sleep 0.15
+if target_focused "$addr" "$title"; then
+  wtype -M ctrl -k v -m ctrl
+  sleep 0.35
 fi
+
+if target_focused "$addr" "$title"; then
+  wtype -k Return
+else
+  notify "Not sent to $name" "You switched windows, so it was filled in but not sent. Press Enter there to send."
+fi
+
+sleep 0.4
+if [[ -n $saved_type ]]; then
+  if [[ $saved_type == text/plain* ]]; then
+    wl-copy <"$saved"
+  else
+    wl-copy --type "$saved_type" <"$saved"
+  fi
+fi
+rm -f -- "$saved"
+
+# Re-apply voice mute preference once the page has started replying.
+apply_audio "$title" "$voice"

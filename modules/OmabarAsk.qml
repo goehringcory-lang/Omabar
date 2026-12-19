@@ -1,38 +1,27 @@
-// Omabar Ask, the bar's assistant: a sparkle in the center of the bar. Hover
-// it (or click it) and a glass box drops down where you type or dictate a
-// question. Enter opens it in your default browser, in the normal chat of the
-// site you picked (Claude, ChatGPT, Gemini, Grok, Claude Duet or ChatGPT Dot),
-// where you are already signed in. The answer is that site's own page; nothing
-// is sent from the bar itself.
+// Omabar Agent (bar module id: omabar-ask): a sparkle in the center of the
+// bar. Hover or click it and a glass box drops down with an auto-focused text
+// input ready immediately for typing or your machine's native dictation.
 //
-// Every site is asked for you; nothing to paste. ChatGPT and Grok take the
-// question in their link. Claude's link fills it in and Enter is pressed once
-// the page is up. Gemini, Claude Duet and ChatGPT Dot have no such link, so
-// bin/omabar-ask pastes it into their chat box and presses Enter, only once
-// the browser window's title shows that site.
-//
-// Pictures: Ctrl+V with a screenshot or photo on the clipboard (or a picture
-// file copied in a file manager) adds it to the box as a thumbnail, up to
-// four. A question with pictures is always pasted in: bin/omabar-ask pastes
-// each picture into the site's chat box, then the text, waits uploadDelay for
-// the upload and presses Enter. Pictures wait in $XDG_RUNTIME_DIR/omabar-ask
-// (private to you) and are removed once asked.
-//
-// Dictation uses Omarchy's own (Setup > Defaults > Dictation, e.g. Voxtype):
-// the mic starts and stops it, and it types into the box. Alt+Space works too.
+// Enter sends your prompt to Gemini Agent (default, https://gemini.google.com/agent)
+// or Claude Duet (https://claude.ai/duet), opened as a compact floating webapp
+// window anchored right under the bar using your existing browser sign-in. The
+// live agent webpage displays the response and plays its native voice output;
+// the speaker button toggles voice mode on or off. Right-click the sparkle (or
+// click Open in the box) to show or focus the floating agent window directly.
 //
 // Settings (inline on the shell.json entry):
-//   providers - which sites to offer, in order (default all of them:
-//               ["claude", "chatgpt", "gemini", "grok", "duet", "dot"])
-//   links     - a page to open for a site instead of the usual one, e.g.
-//               {"duet": "https://claude.ai/…"} (the question is pasted in)
-//   typeDelay - ms a site gets to load before the question is typed in
-//               (default 2500); raise it if a slow page misses it
-//   uploadDelay - ms a site gets to upload pasted pictures before Enter is
-//               pressed (default 3000); raise it for big photos
-//   provider  - the one picked at first (default "claude"); the last one you
-//               used is remembered in ~/.config/omabar/ask.json
-//   hover     - false opens the box on click only (default true)
+//   agents       - which agents to offer, in order (default ["gemini", "duet"])
+//   agent        - default agent on first run (default "gemini"); your last
+//                  choice and voice setting are remembered in
+//                  ~/.config/omabar/ask.json
+//   links        - custom https URLs per agent, e.g.
+//                  {"gemini": "https://gemini.google.com/agent"}
+//   voice        - initial voice mode on first run (default true)
+//   windowWidth  - floating agent window width in logical px (default 460)
+//   windowHeight - floating agent window height in logical px (default 640)
+//   typeDelay    - ms a newly opened agent page gets to load before pasting
+//                  the prompt (default 2500); raise if a slow page misses it
+//   hover        - false opens the box on click only (default true)
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -53,51 +42,47 @@ Item {
     return v === undefined || v === null ? fallback : v
   }
 
-  readonly property var providers: Model.shown(setting("providers", ["claude", "chatgpt", "gemini", "grok", "duet", "dot"]))
+  readonly property var agents: Model.shown(setting("agents", setting("providers", ["gemini", "duet"])))
   readonly property bool hoverOpens: setting("hover", true) !== false
   readonly property string fontName: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
+  readonly property string barPosition: bar && bar.position ? String(bar.position) : "top"
   readonly property string helper: String(Qt.resolvedUrl("../bin/omabar-ask")).replace(/^file:\/\//, "")
-  readonly property string imageHelper: String(Qt.resolvedUrl("../bin/omabar-ask-image")).replace(/^file:\/\//, "")
-  // How long a site gets to load before the question is typed in, in ms.
+  // How long a newly opened agent page gets to load before the prompt is pasted, in ms.
   readonly property int typeDelay: Math.max(500, Number(setting("typeDelay", 2500)) || 2500)
-  // How long pasted pictures get to upload before Enter is pressed, in ms.
-  readonly property int uploadDelay: Math.max(500, Number(setting("uploadDelay", 3000)) || 3000)
+  // Floating webapp window dimensions in logical pixels.
+  readonly property int windowWidth: Math.max(340, Number(setting("windowWidth", 460)) || 460)
+  readonly property int windowHeight: Math.max(360, Number(setting("windowHeight", 640)) || 640)
   readonly property string storeFile: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omabar/ask.json"
 
-  property string providerId: {
-    var first = String(setting("provider", "claude")).toLowerCase()
-    for (var i = 0; i < providers.length; i++) if (providers[i].id === first) return first
-    return providers.length ? providers[0].id : "claude"
+  property string agentId: {
+    var first = String(setting("agent", setting("provider", Model.DEFAULT_AGENT))).toLowerCase()
+    for (var i = 0; i < agents.length; i++) if (agents[i].id === first) return first
+    return agents.length ? agents[0].id : Model.DEFAULT_AGENT
   }
+  property bool voice: setting("voice", true) !== false
   property var history: []
-  // Pictures pasted into the box, as file paths.
-  property var pictures: []
 
   // ── open / close ────────────────────────────────────────────────────
   property bool open: false
   // Set once the pointer reaches the box, so leaving the icon on the way
   // there doesn't close it.
   property bool reached: false
-  property bool listening: false
-  property bool dictationReady: true
 
   function show() {
     if (root.open) return
     root.reached = false
     root.open = true
-    checkDictation()
   }
 
   function close() {
     openTimer.stop()
     leaveTimer.stop()
-    if (root.listening) stopDictation()
     root.open = false
   }
 
-  // Stays open while there's a question in the box or dictation is running,
-  // so a stray pointer never throws away what you typed.
-  readonly property bool busy: (panel.loadedContent && panel.loadedContent.hasText) || root.listening || root.pictures.length > 0
+  // Stays open while there is text in the box so a stray pointer never
+  // discards what you typed or dictated.
+  readonly property bool busy: !!(panel.loadedContent && panel.loadedContent.hasText)
 
   Timer {
     id: openTimer
@@ -115,7 +100,7 @@ Item {
     }
   }
 
-  // ── remembered choice and recent questions ──────────────────────────
+  // ── remembered choice, voice preference and recent prompts ──────────
   FileView {
     id: store
     path: root.storeFile
@@ -124,95 +109,68 @@ Item {
       var data
       try { data = JSON.parse(text()) } catch (e) { return }
       if (!data || typeof data !== "object") return
-      var id = String(data.provider || "")
-      for (var i = 0; i < root.providers.length; i++) if (root.providers[i].id === id) root.providerId = id
+      var id = String(data.agent || data.provider || "").toLowerCase()
+      for (var i = 0; i < root.agents.length; i++) if (root.agents[i].id === id) root.agentId = id
+      if (typeof data.voice === "boolean") root.voice = data.voice
       if (Array.isArray(data.history)) root.history = data.history.filter(function(q) { return typeof q === "string" })
     }
   }
 
   function save() {
-    var json = JSON.stringify({ provider: root.providerId, history: root.history })
-    // Made private (the questions are yours), and moved into place whole.
+    var json = JSON.stringify({ agent: root.agentId, voice: root.voice, history: root.history })
+    // Made private (the prompts are yours), and moved into place whole.
     Quickshell.execDetached(["sh", "-c", 'umask 077; mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"', "sh", root.storeFile, json])
   }
 
-  // ── pictures ────────────────────────────────────────────────────────
-  // Ctrl+V in the box: save the clipboard's picture if it holds one,
-  // otherwise paste its text as usual.
-  Process {
-    id: grabber
-    command: [root.imageHelper, "grab"]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var path = String(text || "").trim()
-        var card = panel.loadedContent
-        if (path === "") {
-          if (card) card.pasteText()
-          return
-        }
-        var next = Model.addPicture(root.pictures, path)
-        if (next.length === root.pictures.length) {
-          // Full (or the same one again): don't keep the extra copy.
-          Quickshell.execDetached([root.imageHelper, "drop", path])
-          if (card && root.pictures.length >= Model.MAX_PICTURES) card.flash("Up to " + Model.MAX_PICTURES + " pictures per question")
-          return
-        }
-        root.pictures = next
-      }
-    }
-  }
-
-  function pastePicture() {
-    if (!grabber.running) grabber.running = true
-  }
-
-  function removePicture(path) {
-    root.pictures = root.pictures.filter(function(p) { return p !== path })
-    Quickshell.execDetached([root.imageHelper, "drop", path])
-  }
-
-  // ── asking ──────────────────────────────────────────────────────────
-  function ask(id, text) {
-    var pictures = root.pictures.slice()
-    var plan = Model.plan(id, text, root.setting("links", null), pictures.length)
+  // ── sending and opening the floating agent window ───────────────────
+  function send(id, text) {
+    var plan = Model.plan(id, text, root.setting("links", null), root.voice)
     if (!plan) return
-    root.providerId = id
-    if (Model.clean(text) !== "") root.history = Model.remember(root.history, text, 20)
+    root.agentId = plan.id
+    root.history = Model.remember(root.history, plan.question, 20)
     save()
     if (panel.loadedContent) panel.loadedContent.clear()
-    // The helper removes the saved pictures once they're in.
-    root.pictures = []
     close()
-    // The question, link and picture paths travel as arguments, never inside
-    // command text.
-    Quickshell.execDetached([root.helper, plan.mode, plan.url, plan.title, plan.name, Model.clean(text), String(root.typeDelay), String(root.uploadDelay)].concat(pictures))
+    Quickshell.execDetached([
+      root.helper,
+      "send",
+      plan.url,
+      plan.classMatch,
+      plan.title,
+      plan.name,
+      plan.question,
+      String(root.typeDelay),
+      String(root.windowWidth),
+      String(root.windowHeight),
+      plan.voice ? "on" : "off",
+      root.barPosition
+    ])
   }
 
-  // ── dictation ───────────────────────────────────────────────────────
-  Process {
-    id: dictationCheck
-    command: ["omarchy-default-dictation"]
-    onExited: function(code) { root.dictationReady = code === 0 }
+  function openWindow(id) {
+    var plan = Model.openPlan(id || root.agentId, root.setting("links", null), root.voice)
+    root.agentId = plan.id
+    save()
+    close()
+    Quickshell.execDetached([
+      root.helper,
+      "open",
+      plan.url,
+      plan.classMatch,
+      plan.title,
+      plan.name,
+      String(root.windowWidth),
+      String(root.windowHeight),
+      plan.voice ? "on" : "off",
+      root.barPosition
+    ])
   }
 
-  function checkDictation() {
-    if (!dictationCheck.running) dictationCheck.running = true
-  }
-
-  function toggleDictation() {
-    if (!root.dictationReady) {
-      // Omarchy's dictation picker (Setup > Defaults > Dictation).
-      Quickshell.execDetached(["omarchy-menu", "toggle", "setup"])
-      close()
-      return
-    }
-    root.listening = !root.listening
-    Quickshell.execDetached(["omarchy-dictation", root.listening ? "start" : "stop"])
-  }
-
-  function stopDictation() {
-    root.listening = false
-    Quickshell.execDetached(["omarchy-dictation", "stop"])
+  function toggleVoice() {
+    root.voice = !root.voice
+    save()
+    var current = Model.agent(root.agentId)
+    Quickshell.execDetached([root.helper, "audio", current.title, root.voice ? "on" : "off"])
   }
 
   // ── on the bar ──────────────────────────────────────────────────────
@@ -235,16 +193,20 @@ Item {
     text: "\u{F0674}"
     active: root.open
     activeColor: Commons.Color.accent
-    tooltipText: root.open ? "" : "Assistant\nAsk " + Model.provider(root.providerId).full + " anything"
+    tooltipText: root.open ? "" : "Agent\n" + Model.agent(root.agentId).full + (root.voice ? " · Voice on" : " · Silent") + "\nRight-click to open window"
     onPressed: function(button) {
+      if (button === Qt.RightButton) {
+        root.openWindow(root.agentId)
+        return
+      }
       if (root.open) root.close()
       else root.show()
     }
   }
 
   // ── the box ─────────────────────────────────────────────────────────
-  // A KeyboardPanel, not a PopupCard: it takes the keyboard the moment it
-  // opens, so you can type (or dictate) straight away.
+  // A KeyboardPanel, not a PopupCard: it takes keyboard focus the moment it
+  // opens, so you can dictate or type straight away.
   KeyboardPanel {
     id: panel
     anchorItem: icon
@@ -261,18 +223,15 @@ Item {
         property alias hovered: cardHover.hovered
         ink: Commons.Color.popups.text
         fontName: root.fontName
-        providers: root.providers
-        providerId: root.providerId
+        agents: root.agents
+        agentId: root.agentId
+        voice: root.voice
         history: root.history
-        listening: root.listening
-        dictationReady: root.dictationReady
-        pictures: root.pictures
 
-        onAsk: function(id, text) { root.ask(id, text) }
-        onPickProvider: function(id) { root.providerId = id; root.save() }
-        onToggleDictation: root.toggleDictation()
-        onPasteRequested: root.pastePicture()
-        onRemovePicture: function(path) { root.removePicture(path) }
+        onSend: function(id, text) { root.send(id, text) }
+        onPickAgent: function(id) { root.agentId = id; root.save() }
+        onOpenAgentWindow: function(id) { root.openWindow(id) }
+        onToggleVoice: root.toggleVoice()
         onCloseRequested: root.close()
         onActiveFocusChanged: if (activeFocus) card.focusField()
 
@@ -286,9 +245,6 @@ Item {
       }
     }
   }
-
-  // Pictures left over from before the shell (re)started are stale.
-  Component.onCompleted: Quickshell.execDetached([root.imageHelper, "clear"])
 
   onOpenChanged: {
     if (open) {

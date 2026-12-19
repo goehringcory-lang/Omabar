@@ -1,100 +1,97 @@
-// What the Ask box does with a question: which chat site it opens and how the
-// question gets asked there. Kept apart from the QML so
-// tests/test_ask_model.py can run it under node.
+// What the Agent box does with a prompt: which agent page it opens in a
+// compact floating webapp window and how that window is matched. Kept apart
+// from the QML so tests/test_ask_model.py can run it under node.
 
-// Each provider's normal chat page (not a coding tool).
-//   name    - what the chip says
-//   full    - the product's full name, for notices
-//   prefill - link that opens a new chat with the question in it ("" if none)
-//   home    - page to open when the question is pasted in instead
-//   sends   - whether the prefilled link sends the question by itself; if
-//             not, bin/omabar-ask presses Enter once the page is up
-//   title   - a word in the browser window's title once the site is open,
-//             so keys are only ever sent to it
-//
-// Gemini, Claude Duet and ChatGPT Dots have no link that carries a question,
-// so bin/omabar-ask pastes it into the chat box and presses Enter. Duet's and
-// Dot's page can be set with the "links" setting.
-var PROVIDERS = [
-  { id: "claude",  name: "Claude",  full: "Claude",      prefill: "https://claude.ai/new?q=", home: "https://claude.ai/new",         sends: false, title: "Claude" },
-  { id: "chatgpt", name: "ChatGPT", full: "ChatGPT",     prefill: "https://chatgpt.com/?q=",  home: "https://chatgpt.com/",          sends: true,  title: "ChatGPT" },
-  { id: "gemini",  name: "Gemini",  full: "Gemini",      prefill: "",                         home: "https://gemini.google.com/app", sends: false, title: "Gemini" },
-  { id: "grok",    name: "Grok",    full: "Grok",        prefill: "https://grok.com/?q=",     home: "https://grok.com/",             sends: true,  title: "Grok" },
-  { id: "duet",    name: "Duet",    full: "Claude Duet", prefill: "",                         home: "https://claude.ai/",            sends: false, title: "Claude" },
-  { id: "dot",     name: "Dot",     full: "ChatGPT Dot", prefill: "",                         home: "https://chatgpt.com/",          sends: false, title: "ChatGPT" }
+// Supported agents, in default order. Gemini Agent is the default.
+//   id    - setting key ("gemini", "duet")
+//   name  - short label on the chip
+//   full  - product name, for placeholders and notices
+//   home  - agent webpage opened as a floating webapp window
+//   title - word in the window's title once the site is open, used as a
+//           fallback match and to identify its audio stream
+var AGENTS = [
+  { id: "gemini", name: "Gemini", full: "Gemini Agent", home: "https://gemini.google.com/agent", title: "Gemini" },
+  { id: "duet",   name: "Duet",   full: "Claude Duet",  home: "https://claude.ai/duet",          title: "Claude" }
 ]
 
-// How many pictures one question can carry. Every site takes at least this
-// many in one message.
-var MAX_PICTURES = 4
+var DEFAULT_AGENT = "gemini"
 
-// Links longer than this go wrong on some sites (cut short, or refused), so a
-// longer question is pasted in instead.
-var MAX_LINK = 6000
-
-function provider(id) {
-  for (var i = 0; i < PROVIDERS.length; i++) if (PROVIDERS[i].id === id) return PROVIDERS[i]
-  return PROVIDERS[0]
+function agent(id) {
+  var wanted = String(id === undefined || id === null ? "" : id).toLowerCase()
+  for (var i = 0; i < AGENTS.length; i++) if (AGENTS[i].id === wanted) return AGENTS[i]
+  return AGENTS[0]
 }
 
-function providerIds() {
+function agentIds() {
   var out = []
-  for (var i = 0; i < PROVIDERS.length; i++) out.push(PROVIDERS[i].id)
+  for (var i = 0; i < AGENTS.length; i++) out.push(AGENTS[i].id)
   return out
 }
 
 // The order the chips show in: the ones named in `only` (a list of ids, from
 // the bar setting), else all of them.
 function shown(only) {
-  if (!Array.isArray(only) || only.length === 0) return PROVIDERS.slice()
+  if (!Array.isArray(only) || only.length === 0) return AGENTS.slice()
   var out = []
   for (var i = 0; i < only.length; i++) {
     var id = String(only[i]).toLowerCase()
-    for (var j = 0; j < PROVIDERS.length; j++) {
-      if (PROVIDERS[j].id === id && out.indexOf(PROVIDERS[j]) === -1) out.push(PROVIDERS[j])
+    for (var j = 0; j < AGENTS.length; j++) {
+      if (AGENTS[j].id === id && out.indexOf(AGENTS[j]) === -1) out.push(AGENTS[j])
     }
   }
-  return out.length ? out : PROVIDERS.slice()
+  return out.length ? out : AGENTS.slice()
 }
 
 function clean(text) {
   return String(text === undefined || text === null ? "" : text).replace(/\r\n?/g, "\n").trim()
 }
 
-// { url, mode, title, name } for bin/omabar-ask: open `url`, then
-//   "link"  - nothing more (the link asks it)
-//   "enter" - press Enter (the link filled it in)
-//   "paste" - paste the question (and any pictures) into the chat box and
-//             press Enter
-// `links` (optional, from the bar setting) maps an id to the page to open for
-// it instead of the usual one, e.g. { duet: "https://claude.ai/…" }.
-// `pictures` is how many pictures go with it; a picture can't travel in a
-// link, so a question with pictures is always pasted in, and a picture on its
-// own (no text) is a question too.
-function plan(id, text, links, pictures) {
-  var p = provider(id)
-  var own = links && typeof links === "object" && typeof links[p.id] === "string" && /^https:\/\//.test(links[p.id]) ? links[p.id] : ""
-  var question = clean(text)
-  var withPictures = Number(pictures) > 0
-  if (!question && !withPictures) return null
-  if (p.prefill && !own && !withPictures) {
-    var url = p.prefill + encodeURIComponent(question)
-    if (url.length <= MAX_LINK) return { url: url, mode: p.sends ? "link" : "enter", title: p.title, name: p.full }
+// Substring of the WM_CLASS Chromium-family browsers assign to --app=<url>
+// windows (e.g. "chrome-gemini.google.com__agent-Default"), so bin/omabar-ask
+// can reuse and float only the agent's own webapp window without touching a
+// regular browser window.
+function classMatch(url) {
+  var match = /^https:\/\/([^\/?#]+)([^?#]*)/i.exec(String(url || "").trim())
+  if (!match) return ""
+  var host = match[1].toLowerCase().replace(/:\d+$/, "")
+  var path = (match[2] || "").replace(/^\/+|\/+$/g, "")
+  if (!path) return host + "__"
+  return host + "__" + path.replace(/[^a-zA-Z0-9]+/g, "_").toLowerCase()
+}
+
+function resolveUrl(entry, links) {
+  if (links && typeof links === "object" && typeof links[entry.id] === "string" && /^https:\/\//.test(links[entry.id])) {
+    return links[entry.id]
   }
-  return { url: own || p.home, mode: "paste", title: p.title, name: p.full }
+  return entry.home
 }
 
-// Adds a pasted picture's path to the list, up to MAX_PICTURES, without
-// repeats. Returns the new list.
-function addPicture(list, path) {
-  var out = Array.isArray(list) ? list.slice() : []
-  path = String(path || "").trim()
-  if (!path || out.indexOf(path) !== -1 || out.length >= MAX_PICTURES) return out
-  out.push(path)
-  return out
+// Plan for sending a prompt to the floating agent webapp window.
+// Returns null when the prompt is empty.
+function plan(id, text, links, voice) {
+  var question = clean(text)
+  if (!question) return null
+  var target = openPlan(id, links, voice)
+  target.question = question
+  return target
 }
 
-// Keeps the last few questions, newest first, without repeats.
+// Plan for opening or focusing the floating agent webapp window without
+// sending a prompt.
+function openPlan(id, links, voice) {
+  var entry = agent(id)
+  var url = resolveUrl(entry, links)
+  return {
+    id: entry.id,
+    url: url,
+    classMatch: classMatch(url),
+    title: entry.title,
+    name: entry.full,
+    voice: voice !== false
+  }
+}
+
+// Keeps the last few prompts, newest first, without repeats.
 function remember(history, text, keep) {
   var question = clean(text)
   var list = Array.isArray(history) ? history.slice() : []
@@ -106,5 +103,16 @@ function remember(history, text, keep) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { PROVIDERS: PROVIDERS, MAX_PICTURES: MAX_PICTURES, addPicture: addPicture, provider: provider, providerIds: providerIds, shown: shown, clean: clean, plan: plan, remember: remember }
+  module.exports = {
+    AGENTS: AGENTS,
+    DEFAULT_AGENT: DEFAULT_AGENT,
+    agent: agent,
+    agentIds: agentIds,
+    shown: shown,
+    clean: clean,
+    classMatch: classMatch,
+    plan: plan,
+    openPlan: openPlan,
+    remember: remember
+  }
 }

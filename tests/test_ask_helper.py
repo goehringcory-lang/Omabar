@@ -3,6 +3,7 @@ repository root:
 
     python3 -m unittest discover -s tests
 """
+import json
 import os
 import shutil
 import stat
@@ -11,19 +12,49 @@ import tempfile
 import unittest
 
 HELPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "omabar-ask")
-IMAGE_HELPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "omabar-ask-image")
+
+DEFAULT_MONITORS = [
+    {"name": "eDP-1", "focused": True, "x": 0, "y": 0, "width": 1920, "height": 1080,
+     "scale": 1.0, "transform": 0, "reserved": [0, 46, 0, 0]},
+]
 
 STUBS = {
-    # Logs each call; the focused window's title comes from $STUB/title.
-    "omarchy-launch-browser": 'echo "open $*" >> "$STUB/log"',
-    "hyprctl": 'printf \'{"title":"%s"}\' "$(cat "$STUB/title" 2>/dev/null)"',
-    "wtype": 'echo "wtype $*" >> "$STUB/log"',
-    "wl-copy": 'if [[ $1 == --type ]]; then echo "copy-$2 $(cat)"; else echo "copy $(cat)"; fi >> "$STUB/log"',
-    # What's on the clipboard comes from $STUB/types and $STUB/clip.
-    "wl-paste": 'if [[ $1 == --list-types ]]; then cat "$STUB/types" 2>/dev/null || echo text/plain; '
-                'else cat "$STUB/clip" 2>/dev/null || printf "old clip"; fi',
-    "omarchy-notification-send": 'echo "notify $*" >> "$STUB/log"',
-    "omarchy-cmd-missing": "exit 1",
+    "omarchy-launch-webapp": (
+        'echo "webapp $*" >> "$STUB/log"\n'
+        'if [[ -f "$STUB/after_clients.json" ]]; then cp "$STUB/after_clients.json" "$STUB/clients.json"; fi\n'
+        'if [[ -f "$STUB/after_active.json" ]]; then cp "$STUB/after_active.json" "$STUB/active.json"; fi\n'
+    ),
+    "omarchy-launch-browser": 'echo "browser $*" >> "$STUB/log"\n',
+    "hyprctl": (
+        'if [[ $1 == "clients" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/clients.json" 2>/dev/null || echo "[]"\n'
+        'elif [[ $1 == "activewindow" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/active.json" 2>/dev/null || echo "{}"\n'
+        'elif [[ $1 == "activeworkspace" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/workspace.json" 2>/dev/null || echo \'{"id":1}\'\n'
+        'elif [[ $1 == "monitors" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/monitors.json" 2>/dev/null || echo "[]"\n'
+        'elif [[ $1 == "dispatch" ]]; then\n'
+        '  shift\n'
+        '  echo "hyprctl dispatch $*" >> "$STUB/log"\n'
+        'fi\n'
+    ),
+    "wtype": 'echo "wtype $*" >> "$STUB/log"\n',
+    "wl-copy": (
+        'if [[ $1 == --type ]]; then echo "copy-$2 $(cat)"; else echo "copy $(cat)"; fi >> "$STUB/log"\n'
+    ),
+    "wl-paste": (
+        'if [[ $1 == --list-types ]]; then cat "$STUB/types" 2>/dev/null || echo text/plain\n'
+        'else cat "$STUB/clip" 2>/dev/null || printf "old clip"; fi\n'
+    ),
+    "pactl": (
+        'if [[ $1 == "list" && $2 == "sink-inputs" ]]; then\n'
+        '  cat "$STUB/sink_inputs" 2>/dev/null || true\n'
+        'else\n'
+        '  echo "pactl $*" >> "$STUB/log"\n'
+        'fi\n'
+    ),
+    "omarchy-notification-send": 'echo "notify $*" >> "$STUB/log"\n',
 }
 
 
@@ -31,164 +62,164 @@ STUBS = {
 class AskHelperTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        bindir = os.path.join(self.dir, "bin")
-        os.mkdir(bindir)
+        self.bindir = os.path.join(self.dir, "bin")
+        os.mkdir(self.bindir)
         for name, body in STUBS.items():
-            path = os.path.join(bindir, name)
-            with open(path, "w") as f:
-                f.write("#!/bin/bash\n" + body + "\n")
-            os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
-        self.pics = os.path.join(self.dir, "pics")
-        self.env = dict(os.environ, STUB=self.dir, OMABAR_ASK_WAIT_TICKS="3", OMABAR_ASK_IMAGES=self.pics,
-                        PATH=bindir + ":" + os.environ["PATH"])
+            self.write_stub(name, body)
+        self.write_json("monitors.json", DEFAULT_MONITORS)
+        self.write_json("clients.json", [])
+        self.write_json("active.json", {})
+        self.write_json("workspace.json", {"id": 1})
+        self.env = dict(os.environ, STUB=self.dir, OMABAR_ASK_WAIT_TICKS="3",
+                        PATH=self.bindir + ":" + os.environ["PATH"])
 
     def tearDown(self):
         shutil.rmtree(self.dir)
+
+    def write_stub(self, name, body):
+        path = os.path.join(self.bindir, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/bash\n" + body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
 
     def write(self, name, text):
         with open(os.path.join(self.dir, name), "w") as f:
             f.write(text)
 
-    def picture(self, name, data="PNGDATA"):
-        os.makedirs(self.pics, exist_ok=True)
-        path = os.path.join(self.pics, name)
-        with open(path, "w") as f:
-            f.write(data)
-        return path
+    def write_json(self, name, data):
+        self.write(name, json.dumps(data))
 
-    def run_helper(self, mode, title_now, expect="Gemini", question="why is the sky blue?", pictures=()):
-        self.write("title", title_now)
-        subprocess.run([HELPER, mode, "https://gemini.google.com/app", expect, "Gemini", question, "0", "0", *pictures],
-                       env=self.env, check=True, timeout=30)
-        with open(os.path.join(self.dir, "log")) as f:
+    def log_lines(self):
+        path = os.path.join(self.dir, "log")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
             return f.read().splitlines()
 
-    def test_pastes_and_sends_then_restores_clipboard(self):
-        log = self.run_helper("paste", "Google Gemini - Brave")
+    def run_ask(self, *args):
+        subprocess.run([HELPER, *args], env=self.env, check=True, timeout=30)
+        return self.log_lines()
+
+    def test_launches_floats_docks_and_sends_to_gemini_agent(self):
+        win = {"address": "0xagent1", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": False}
+        self.write_json("after_clients.json", [win])
+        self.write_json("after_active.json", win)
+
+        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "summarize my inbox", "0", "460", "640", "on", "top")
         self.assertEqual(log, [
-            "open https://gemini.google.com/app",
-            "copy why is the sky blue?",
+            "webapp https://gemini.google.com/agent",
+            "hyprctl dispatch setfloating address:0xagent1",
+            "hyprctl dispatch resizewindowpixel exact 460 640,address:0xagent1",
+            "hyprctl dispatch movewindowpixel exact 730 58,address:0xagent1",
+            "hyprctl dispatch focuswindow address:0xagent1",
+            "hyprctl dispatch alterzorder top,address:0xagent1",
+            "copy summarize my inbox",
             "wtype -M ctrl -k v -m ctrl",
             "wtype -k Return",
             "copy old clip",
         ])
+
+    def test_positions_correctly_on_hidpi_and_bottom_bar(self):
+        self.write_json("monitors.json", [
+            {"name": "DP-1", "focused": True, "x": 1920, "y": 0, "width": 3840, "height": 2160,
+             "scale": 2.0, "transform": 0, "reserved": [0, 0, 0, 48]},
+        ])
+        win = {"address": "0xduet1", "class": "brave-claude.ai__duet-Default",
+               "initialClass": "brave-claude.ai__duet-Default",
+               "title": "Claude", "workspace": {"id": 1}, "floating": False}
+        self.write_json("after_clients.json", [win])
+        self.write_json("after_active.json", win)
+
+        log = self.run_ask("open", "https://claude.ai/duet", "claude.ai__duet",
+                           "Claude", "Claude Duet", "460", "640", "on", "bottom")
+        # Logical size: 1920x1080 at x=1920 -> x = 1920 + (1920-460)/2 = 2650,
+        # y = 0 + 1080 - 48 - 640 - 12 = 380.
+        self.assertIn("hyprctl dispatch resizewindowpixel exact 460 640,address:0xduet1", log)
+        self.assertIn("hyprctl dispatch movewindowpixel exact 2650 380,address:0xduet1", log)
+        self.assertFalse(any(line.startswith("wtype") for line in log))
+
+    def test_reuses_existing_floating_window_on_same_workspace(self):
+        win = {"address": "0xagent2", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": True}
+        self.write_json("clients.json", [win])
+        self.write_json("active.json", win)
+
+        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "follow up", "0", "460", "640", "on", "top")
+        self.assertFalse(any(line.startswith("webapp ") for line in log))
+        self.assertEqual(log[:2], [
+            "hyprctl dispatch focuswindow address:0xagent2",
+            "hyprctl dispatch alterzorder top,address:0xagent2",
+        ])
+        self.assertIn("copy follow up", log)
+        self.assertIn("wtype -k Return", log)
+
+    def test_pulls_existing_window_from_another_workspace_under_bar(self):
+        win = {"address": "0xagent3", "class": "chrome-claude.ai__duet-Default",
+               "initialClass": "chrome-claude.ai__duet-Default",
+               "title": "Claude", "workspace": {"id": 3}, "floating": True}
+        self.write_json("clients.json", [win])
+        self.write_json("active.json", win)
+        self.write_json("workspace.json", {"id": 2})
+
+        log = self.run_ask("open", "https://claude.ai/duet", "claude.ai__duet",
+                           "Claude", "Claude Duet", "460", "640", "on", "top")
+        self.assertFalse(any(line.startswith("webapp ") for line in log))
+        self.assertEqual(log[0], "hyprctl dispatch movetoworkspacesilent 2,address:0xagent3")
+        self.assertIn("hyprctl dispatch movewindowpixel exact 730 58,address:0xagent3", log)
 
     def test_never_types_into_another_window(self):
-        # The site never becomes the focused window: nothing is typed, and the
-        # question is left on the clipboard with a notice.
-        log = self.run_helper("paste", "Terminal - nvim")
+        win = {"address": "0xagent4", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": True}
+        self.write_json("clients.json", [win])
+        # User switched away to a regular browser tab that also has "Gemini" in its title.
+        self.write_json("active.json", {"address": "0xother", "title": "Gemini Docs - Brave"})
+
+        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "keep safe", "0", "460", "640", "on", "top")
         self.assertFalse(any(line.startswith("wtype") for line in log))
-        self.assertIn("copy why is the sky blue?", log)
-        self.assertTrue(any(line.startswith("notify") for line in log))
+        self.assertIn("copy keep safe", log)
+        self.assertTrue(any(line.startswith("notify ") for line in log))
 
-    def test_link_mode_only_opens(self):
-        self.assertEqual(self.run_helper("link", "Terminal"), ["open https://gemini.google.com/app"])
+    def test_falls_back_to_browser_without_floating_it(self):
+        os.remove(os.path.join(self.bindir, "omarchy-launch-webapp"))
+        # Prevent finding any real omarchy-launch-webapp on the host PATH.
+        self.write_stub("omarchy-launch-webapp", "exit 1\n")
+        self.write_json("active.json", {"address": "0xbrowser", "title": "Google Gemini - Firefox"})
 
-    def test_enter_mode_presses_enter_only(self):
-        self.assertEqual(self.run_helper("enter", "Claude - Brave", "Claude"),
-                         ["open https://gemini.google.com/app", "wtype -k Return"])
+        log = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "hello browser", "0", "460", "640", "on", "top")
+        self.assertIn("browser https://gemini.google.com/agent", log)
+        self.assertFalse(any("setfloating" in line for line in log))
+        self.assertIn("copy hello browser", log)
+        self.assertIn("wtype -k Return", log)
 
-    def test_pictures_go_in_before_the_question(self):
-        a = self.picture("paste-a.png", "AAA")
-        b = self.picture("paste-b.jpg", "BBB")
-        # Even in link mode: a picture can only be pasted in.
-        log = self.run_helper("link", "Google Gemini - Brave", pictures=(a, b))
-        self.assertEqual(log, [
-            "open https://gemini.google.com/app",
-            "copy-image/png AAA",
-            "wtype -M ctrl -k v -m ctrl",
-            "copy-image/jpeg BBB",
-            "wtype -M ctrl -k v -m ctrl",
-            "copy why is the sky blue?",
-            "wtype -M ctrl -k v -m ctrl",
-            "wtype -k Return",
-            "copy old clip",
+    def test_audio_mutes_and_unmutes_only_matching_agent_stream(self):
+        self.write("sink_inputs", (
+            "Sink Input #41\n"
+            "\tProperties:\n"
+            "\t\tmedia.name = \"Spotify\"\n"
+            "Sink Input #42\n"
+            "\tProperties:\n"
+            "\t\tmedia.name = \"Google Gemini\"\n"
+            "Sink Input #43\n"
+            "\tProperties:\n"
+            "\t\tmedia.name = \"Claude Duet\"\n"
+        ))
+
+        log_off = self.run_ask("audio", "Gemini", "off")
+        self.assertEqual(log_off, ["pactl set-sink-input-mute 42 1"])
+
+        log_on = self.run_ask("audio", "Gemini", "on")
+        self.assertEqual(log_on, [
+            "pactl set-sink-input-mute 42 1",
+            "pactl set-sink-input-mute 42 0",
         ])
-        # Asked, so the saved pictures are gone.
-        self.assertFalse(os.path.exists(a) or os.path.exists(b))
-
-    def test_picture_alone_and_image_clipboard_restored(self):
-        a = self.picture("paste-a.png", "AAA")
-        self.write("types", "image/png\n")
-        self.write("clip", "SHOT")
-        log = self.run_helper("paste", "Gemini", question="", pictures=(a,))
-        self.assertEqual(log, [
-            "open https://gemini.google.com/app",
-            "copy-image/png AAA",
-            "wtype -M ctrl -k v -m ctrl",
-            "wtype -k Return",
-            "copy-image/png SHOT",
-        ])
-
-    def test_pictures_kept_when_site_never_opens(self):
-        a = self.picture("paste-a.png")
-        log = self.run_helper("paste", "Terminal", pictures=(a,))
-        self.assertFalse(any(line.startswith("wtype") for line in log))
-        self.assertIn("copy why is the sky blue?", log)
-        self.assertTrue(os.path.exists(a))
-
-
-@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
-class AskImageTest(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        bindir = os.path.join(self.dir, "bin")
-        os.mkdir(bindir)
-        path = os.path.join(bindir, "wl-paste")
-        with open(path, "w") as f:
-            f.write("#!/bin/bash\n" + STUBS["wl-paste"].replace("|| printf \"old clip\"", "") + "\n")
-        os.chmod(path, 0o755)
-        self.pics = os.path.join(self.dir, "pics")
-        self.env = dict(os.environ, STUB=self.dir, OMABAR_ASK_IMAGES=self.pics, PATH=bindir + ":" + os.environ["PATH"])
-
-    def tearDown(self):
-        shutil.rmtree(self.dir)
-
-    def clipboard(self, types, data):
-        with open(os.path.join(self.dir, "types"), "w") as f:
-            f.write(types)
-        with open(os.path.join(self.dir, "clip"), "w") as f:
-            f.write(data)
-
-    def grab(self):
-        return subprocess.run([IMAGE_HELPER, "grab"], env=self.env, capture_output=True, text=True, timeout=10)
-
-    def test_grabs_a_screenshot(self):
-        self.clipboard("text/html\nimage/png\n", "PNGDATA")
-        out = self.grab()
-        self.assertEqual(out.returncode, 0)
-        path = out.stdout.strip()
-        self.assertTrue(path.startswith(self.pics + "/paste-") and path.endswith(".png"))
-        with open(path) as f:
-            self.assertEqual(f.read(), "PNGDATA")
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-
-    def test_text_is_not_a_picture(self):
-        self.clipboard("text/plain\n", "hello")
-        out = self.grab()
-        self.assertEqual(out.returncode, 1)
-        self.assertEqual(out.stdout, "")
-
-    def test_grabs_a_copied_photo_file(self):
-        photo = os.path.join(self.dir, "My Photo.JPG")
-        with open(photo, "w") as f:
-            f.write("JPEGDATA")
-        self.clipboard("text/uri-list\n", "file://" + photo.replace(" ", "%20") + "\r\n")
-        path = self.grab().stdout.strip()
-        self.assertTrue(path.endswith(".jpg"))
-        with open(path) as f:
-            self.assertEqual(f.read(), "JPEGDATA")
-
-    def test_drop_only_removes_its_own(self):
-        self.clipboard("image/png\n", "PNGDATA")
-        path = self.grab().stdout.strip()
-        outside = os.path.join(self.dir, "keep.png")
-        open(outside, "w").close()
-        subprocess.run([IMAGE_HELPER, "drop", outside], env=self.env, timeout=10)
-        subprocess.run([IMAGE_HELPER, "drop", self.pics + "/../keep.png"], env=self.env, timeout=10)
-        self.assertTrue(os.path.exists(outside))
-        subprocess.run([IMAGE_HELPER, "drop", path], env=self.env, check=True, timeout=10)
-        self.assertFalse(os.path.exists(path))
 
 
 if __name__ == "__main__":
