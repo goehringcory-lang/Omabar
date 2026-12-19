@@ -114,7 +114,7 @@ private=$(mb "$(($(rollup_field "$pid" Private_Clean) + $(rollup_field "$pid" Pr
 threads=$(status_field "$pid" Threads)
 uptime=$(ps -o etime= -p "$pid" | tr -d ' ')
 
-# What the shell keeps running beside itself (Omabar's mail watcher is one).
+# What the shell keeps running beside itself.
 helpers=$(ps -o rss=,comm= --ppid "$pid" 2>/dev/null | awk '{ n++; kb += $1; names = names (names ? ", " : "") $2 } END { if (n) printf "%d (%s), %.0f MB", n, names, kb / 1024; else printf "none" }')
 revision=$(git -C "$PLUGIN_DIR" log -1 --format=%h 2>/dev/null || echo "?")
 
