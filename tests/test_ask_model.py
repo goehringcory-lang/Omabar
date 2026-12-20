@@ -33,6 +33,42 @@ def plain(messages):
 
 @unittest.skipUnless(NODE, "node is not installed")
 class AskModelTest(unittest.TestCase):
+    def test_agent_mode_is_default_and_builds_webapp_commands(self):
+        self.assertEqual(call("normalizeMode", None), "agent")
+        self.assertEqual(call("normalizeMode", "unknown"), "agent")
+        self.assertEqual(call("normalizeMode", "live"), "live")
+        self.assertEqual(call("resolveAgentUrl", ""), "https://gemini.google.com/agent")
+        self.assertEqual(call("resolveAgentUrl", "javascript:alert(1)"), "https://gemini.google.com/agent")
+        self.assertEqual(call("resolveAgentUrl", "https://gemini.google.com/app"), "https://gemini.google.com/app")
+        self.assertEqual(call("classMatch", "https://gemini.google.com/agent"), "gemini.google.com__agent")
+        self.assertIsNone(call("agentSendPlan", "   ", "", True))
+        plan = call("agentSendPlan", "  summarize my inbox ", "", True)
+        self.assertEqual(plan, {
+            "id": "gemini",
+            "url": "https://gemini.google.com/agent",
+            "classMatch": "gemini.google.com__agent",
+            "title": "Gemini",
+            "name": "Gemini Agent",
+            "voice": True,
+            "question": "summarize my inbox",
+        })
+        self.assertEqual(
+            call("sendCommand", plan, 2500, 460, 640, "top"),
+            ["send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+             "Gemini", "Gemini Agent", "summarize my inbox", "2500", "460", "640", "on", "top"],
+        )
+        open_plan = call("agentOpenPlan", "", False)
+        self.assertEqual(
+            call("openCommand", open_plan, 460, 640, "bottom"),
+            ["open", "https://gemini.google.com/agent", "gemini.google.com__agent",
+             "Gemini", "Gemini Agent", "460", "640", "off", "bottom"],
+        )
+        self.assertEqual(call("audioCommand", False), ["audio", "Gemini", "off"])
+        self.assertEqual(call("audioCommand", True), ["audio", "Gemini", "on"])
+        self.assertIn("Gmail", call("agentHint", {}))
+        self.assertIn("muted", call("agentHint", {"voice": False}))
+        self.assertIn("clipboard", call("agentHint", {"wtype": False}))
+
     def test_commands_ask_the_helper_and_never_a_browser(self):
         self.assertEqual(call("command", "  what's up? "), ["ask", "--", "what's up?"])
         self.assertIsNone(call("command", "   "))

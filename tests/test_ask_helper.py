@@ -418,6 +418,8 @@ class AskHelperTest(unittest.TestCase):
 
     def test_status_reports_gemini_and_the_microphone(self):
         status = json.loads(self.run_helper("status").stdout)
+        self.assertEqual(status["default_mode"], "agent")
+        self.assertEqual(status["webapp"]["url"], "https://gemini.google.com/agent")
         self.assertEqual(list(status["agents"]), ["gemini"])
         self.assertFalse(status["agents"]["gemini"]["ready"])
         self.stub("parecord", "pacat")
@@ -426,7 +428,7 @@ class AskHelperTest(unittest.TestCase):
         self.assertTrue(status["agents"]["gemini"]["ready"])
         self.assertEqual((status["voice"], status["mic"], status["speaker"]), ("live", "parecord", "pacat"))
 
-    # ── typed chat (Voice chat off) ──────────────────────────────────────
+    # ── typed chat (Voice chat off in Live mode) ─────────────────────────
     def test_gemini_streams_and_sends_the_history(self):
         server, url = self.gemini()
         self.configure(gemini_key="good-key")
@@ -449,6 +451,194 @@ class AskHelperTest(unittest.TestCase):
         self.assertEqual(event["t"], "error")
         self.assertTrue(event["setup"])
         self.assertIn("API key not valid", event["text"])
+
+
+WEBAPP_STUBS = {
+    "omarchy-launch-webapp": (
+        'echo "webapp $*" >> "$STUB/log"\n'
+        'if [[ -f "$STUB/after_clients.json" ]]; then cp "$STUB/after_clients.json" "$STUB/clients.json"; fi\n'
+        'if [[ -f "$STUB/after_active.json" ]]; then cp "$STUB/after_active.json" "$STUB/active.json"; fi\n'
+    ),
+    "hyprctl": (
+        'if [[ $1 == "clients" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/clients.json" 2>/dev/null || echo "[]"\n'
+        'elif [[ $1 == "activewindow" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/active.json" 2>/dev/null || echo "{}"\n'
+        'elif [[ $1 == "activeworkspace" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/workspace.json" 2>/dev/null || echo \'{"id":1}\'\n'
+        'elif [[ $1 == "monitors" && $2 == "-j" ]]; then\n'
+        '  cat "$STUB/monitors.json" 2>/dev/null || echo "[]"\n'
+        'elif [[ $1 == "dispatch" ]]; then\n'
+        '  shift\n'
+        '  echo "hyprctl dispatch $*" >> "$STUB/log"\n'
+        'fi\n'
+    ),
+    "wtype": 'echo "wtype $*" >> "$STUB/log"\n',
+    "wl-copy": 'if [[ $1 == --type ]]; then echo "copy-$2 $(cat)"; else echo "copy $(cat)"; fi >> "$STUB/log"\n',
+    "wl-paste": (
+        'if [[ $1 == --list-types ]]; then cat "$STUB/types" 2>/dev/null || echo text/plain\n'
+        'else cat "$STUB/clip" 2>/dev/null || printf "old clip"; fi\n'
+    ),
+    "pactl": (
+        'if [[ $1 == "list" && $2 == "sink-inputs" ]]; then\n'
+        '  cat "$STUB/sink_inputs" 2>/dev/null || true\n'
+        'else\n'
+        '  echo "pactl $*" >> "$STUB/log"\n'
+        'fi\n'
+    ),
+    "omarchy-notification-send": 'echo "notify $*" >> "$STUB/log"\n',
+}
+
+
+class AskWebappHelperTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="omabar-webapp-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        for name, body in WEBAPP_STUBS.items():
+            self.write_stub(name, body)
+        self.write_json("monitors.json", [
+            {"name": "eDP-1", "focused": True, "x": 0, "y": 0, "width": 1920, "height": 1080,
+             "scale": 1.0, "transform": 0, "reserved": [0, 46, 0, 0]},
+        ])
+        self.write_json("clients.json", [])
+        self.write_json("active.json", {})
+        self.write_json("workspace.json", {"id": 1})
+        self.env = {
+            "PATH": self.bin + os.pathsep + os.path.dirname(sys.executable) + ":/usr/bin:/bin",
+            "HOME": self.tmp,
+            "STUB": self.tmp,
+            "OMABAR_ASK_WAIT_TICKS": "3",
+        }
+
+    def write_stub(self, name, body):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as handle:
+            handle.write("#!/bin/bash\n" + body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+
+    def write(self, name, text):
+        with open(os.path.join(self.tmp, name), "w") as handle:
+            handle.write(text)
+
+    def write_json(self, name, data):
+        self.write(name, json.dumps(data))
+
+    def log_lines(self):
+        path = os.path.join(self.tmp, "log")
+        if not os.path.exists(path):
+            return []
+        with open(path) as handle:
+            return handle.read().splitlines()
+
+    def run_ask(self, *args):
+        return subprocess.run([sys.executable, HELPER] + list(args), env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_launches_floats_docks_and_sends_to_gemini_agent(self):
+        win = {"address": "0xagent1", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": False}
+        self.write_json("after_clients.json", [win])
+        self.write_json("after_active.json", win)
+        res = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "summarize my inbox", "0", "460", "640", "on", "top")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.log_lines(), [
+            "webapp https://gemini.google.com/agent",
+            "hyprctl dispatch setfloating address:0xagent1",
+            "hyprctl dispatch resizewindowpixel exact 460 640,address:0xagent1",
+            "hyprctl dispatch movewindowpixel exact 730 58,address:0xagent1",
+            "hyprctl dispatch focuswindow address:0xagent1",
+            "hyprctl dispatch alterzorder top,address:0xagent1",
+            "copy summarize my inbox",
+            "wtype -M ctrl -k v -m ctrl",
+            "wtype -k Return",
+            "copy old clip",
+        ])
+
+    def test_open_positions_on_hidpi_rotated_and_bottom_bar(self):
+        self.write_json("monitors.json", [
+            {"name": "DP-1", "focused": True, "x": 1920, "y": 0, "width": 2160, "height": 3840,
+             "scale": 2.0, "transform": 1, "reserved": [0, 0, 0, 48]},
+        ])
+        win = {"address": "0xagent2", "class": "brave-gemini.google.com__agent-Default",
+               "initialClass": "brave-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": False}
+        self.write_json("after_clients.json", [win])
+        self.write_json("after_active.json", win)
+        res = self.run_ask("open", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "460", "640", "on", "bottom")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        log = self.log_lines()
+        self.assertIn("hyprctl dispatch resizewindowpixel exact 460 640,address:0xagent2", log)
+        self.assertIn("hyprctl dispatch movewindowpixel exact 2650 380,address:0xagent2", log)
+        self.assertFalse(any(line.startswith("wtype") for line in log))
+
+    def test_reuses_existing_window_and_moves_from_other_workspace(self):
+        win = {"address": "0xagent3", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 2}, "floating": True}
+        self.write_json("clients.json", [win])
+        self.write_json("active.json", win)
+        res = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "follow up", "0", "460", "640", "on", "top")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        log = self.log_lines()
+        self.assertFalse(any(line.startswith("webapp ") for line in log))
+        self.assertEqual(log[0], "hyprctl dispatch movetoworkspacesilent 1,address:0xagent3")
+        self.assertIn("copy follow up", log)
+        self.assertIn("wtype -k Return", log)
+
+    def test_audio_mutes_only_matching_stream(self):
+        self.write("sink_inputs", (
+            "Sink Input #12\n"
+            "\tProperties:\n"
+            '\t\tmedia.name = "Spotify"\n'
+            "Sink Input #34\n"
+            "\tProperties:\n"
+            '\t\tmedia.name = "Google Gemini - Chromium"\n'
+        ))
+        self.assertEqual(self.run_ask("audio", "Gemini", "off").returncode, 0)
+        self.assertEqual(self.run_ask("audio", "Gemini", "on").returncode, 0)
+        self.assertEqual(self.log_lines(), [
+            "pactl set-sink-input-mute 34 1",
+            "pactl set-sink-input-mute 34 0",
+        ])
+
+    def test_send_without_wtype_leaves_prompt_on_clipboard(self):
+        os.unlink(os.path.join(self.bin, "wtype"))
+        win = {"address": "0xagent4", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": True}
+        self.write_json("clients.json", [win])
+        self.write_json("active.json", win)
+        res = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "check drive", "0")
+        self.assertEqual(res.returncode, 0)
+        log = self.log_lines()
+        self.assertIn("copy check drive", log)
+        self.assertTrue(any(line.startswith("notify ") for line in log))
+
+    def test_send_never_types_into_other_focused_window(self):
+        win = {"address": "0xagent5", "class": "chrome-gemini.google.com__agent-Default",
+               "initialClass": "chrome-gemini.google.com__agent-Default",
+               "title": "Gemini", "workspace": {"id": 1}, "floating": True}
+        other = {"address": "0xother", "title": "Terminal"}
+        self.write_json("clients.json", [win])
+        self.write_json("active.json", other)
+        res = self.run_ask("send", "https://gemini.google.com/agent", "gemini.google.com__agent",
+                           "Gemini", "Gemini Agent", "secret prompt", "0")
+        self.assertEqual(res.returncode, 0)
+        log = self.log_lines()
+        self.assertFalse(any(line.startswith("wtype") for line in log))
+        self.assertIn("copy secret prompt", log)
+        self.assertTrue(any(line.startswith("notify ") for line in log))
+
+    def test_send_rejects_non_https_url(self):
+        res = self.run_ask("send", "http://example.com", "example.com__", "Ex", "Ex", "hi")
+        self.assertEqual(res.returncode, 1)
 
 
 if __name__ == "__main__":

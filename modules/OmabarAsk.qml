@@ -1,20 +1,22 @@
 // Omabar Agent (bar module id: omabar-ask): a sparkle in the center of the
-// bar. Hover or click it and a glass box drops down where you talk or type
-// with Gemini. Nothing opens in a browser.
+// bar. Hover or click it and a glass box drops down with two Gemini modes:
 //
-// Voice chat (the switch in the box, or right-click the sparkle) is Gemini
-// Live: press the microphone and just talk. Gemini hears you, answers out
-// loud in a natural voice, and both sides show up in the box as text. It
-// keeps listening for your next question until you press the mic again,
-// close the box, or go quiet for a while. Typing during a voice chat gets a
-// spoken answer too. With Voice chat off the box is a quiet typed chat.
-//
-// First run: `omabar-ask setup` (the box offers it) takes a free Gemini key.
+//   Agent (default) - Google's real Gemini Agent (https://gemini.google.com/agent)
+//                     in a compact floating webapp window docked under the bar,
+//                     using your signed-in browser profile for native access to
+//                     Gmail, Drive, Calendar, Photos, Tasks, and more.
+//   Live            - In-bar Gemini Live voice chat (or quiet typed API chat)
+//                     using a free Gemini API key (`omabar-ask setup`).
 //
 // Settings (inline on the shell.json entry):
-//   voice  - voice chat on first run (default true); the switch is then
-//            remembered in ~/.config/omabar/ask.json
-//   hover  - false opens the box on click only (default true)
+//   mode         - "agent" (default) or "live" on first run; once you pick a
+//                  mode chip (or press Ctrl+Tab) it is remembered in ask.json
+//   agentUrl     - custom https URL for Agent mode (default gemini.google.com/agent)
+//   windowWidth  - floating Agent window width in logical px (default 460)
+//   windowHeight - floating Agent window height in logical px (default 640)
+//   typeDelay    - ms a fresh Agent page gets to load before paste (default 2500)
+//   voice        - voice on first run (default true); remembered in ask.json
+//   hover        - false opens the box on click only (default true)
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -37,15 +39,22 @@ Item {
 
   readonly property bool hoverOpens: setting("hover", true) !== false
   readonly property string fontName: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
+  readonly property string barPosition: bar && bar.position ? String(bar.position) : "top"
   readonly property string helper: String(Qt.resolvedUrl("../bin/omabar-ask")).replace(/^file:\/\//, "")
+  readonly property string agentUrl: Model.resolveAgentUrl(setting("agentUrl", ""))
+  readonly property int typeDelay: Math.max(500, Number(setting("typeDelay", 2500)) || 2500)
+  readonly property int windowWidth: Math.max(340, Number(setting("windowWidth", 460)) || 460)
+  readonly property int windowHeight: Math.max(360, Number(setting("windowHeight", 640)) || 640)
   readonly property string storeFile: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omabar/ask.json"
 
+  property string mode: Model.normalizeMode(setting("mode", Model.DEFAULT_MODE))
+  property bool modePicked: false
   property bool voice: setting("voice", true) !== false
   property var history: []
 
   // What `omabar-ask status` says is set up; null until it has answered.
   property var status: null
-  // The conversation on screen, and what Gemini is doing with it.
+  // The in-bar Live conversation on screen, and what Gemini is doing with it.
   property var messages: []
   property bool answering: false
   // The voice chat: running while Gemini Live is connected, and its state
@@ -97,7 +106,7 @@ Item {
     }
   }
 
-  // ── remembered voice preference and recent prompts ──────────────────
+  // ── remembered mode, voice preference, and recent prompts ───────────
   FileView {
     id: store
     path: root.storeFile
@@ -106,16 +115,35 @@ Item {
       var data
       try { data = JSON.parse(text()) } catch (e) { return }
       if (!data || typeof data !== "object") return
+      if (data.modePicked === true && (data.mode === "agent" || data.mode === "live")) {
+        root.mode = data.mode
+        root.modePicked = true
+      }
       if (typeof data.voice === "boolean") root.voice = data.voice
       if (Array.isArray(data.history)) root.history = data.history.filter(function(q) { return typeof q === "string" })
     }
   }
 
   function save() {
-    var data = { voice: root.voice, history: root.history }
+    var data = { mode: root.mode, modePicked: root.modePicked, voice: root.voice, history: root.history }
     var json = JSON.stringify(data)
     // Made private (the prompts are yours), and moved into place whole.
     Quickshell.execDetached(["sh", "-c", 'umask 077; mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"', "sh", root.storeFile, json])
+  }
+
+  function setMode(next) {
+    var target = Model.normalizeMode(next)
+    if (target !== "live") {
+      root.endLive()
+      if (askProc.running) askProc.signal(15)
+    }
+    root.mode = target
+    root.modePicked = true
+    save()
+  }
+
+  function toggleMode() {
+    root.setMode(root.mode === "agent" ? "live" : "agent")
   }
 
   // ── what is set up ──────────────────────────────────────────────────
@@ -140,7 +168,14 @@ Item {
     else Quickshell.execDetached(["sh", "-c", command])
   }
 
-  // ── typed questions with voice chat off ────────────────────────────
+  // ── Gemini Agent floating webapp ────────────────────────────────────
+  function openAgent() {
+    var plan = Model.agentOpenPlan(root.agentUrl, root.voice)
+    root.close()
+    Quickshell.execDetached([root.helper].concat(Model.openCommand(plan, root.windowWidth, root.windowHeight, root.barPosition)))
+  }
+
+  // ── typed questions with voice chat off (Live mode) ─────────────────
   Process {
     id: askProc
     stdout: SplitParser {
@@ -191,7 +226,18 @@ Item {
 
   function send(text) {
     var question = Model.clean(text)
-    if (!question || askProc.running) return
+    if (!question) return
+    if (root.mode === "agent") {
+      var plan = Model.agentSendPlan(question, root.agentUrl, root.voice)
+      if (!plan) return
+      root.history = Model.remember(root.history, question, 20)
+      save()
+      if (panel.loadedContent) panel.loadedContent.clear()
+      root.close()
+      Quickshell.execDetached([root.helper].concat(Model.sendCommand(plan, root.typeDelay, root.windowWidth, root.windowHeight, root.barPosition)))
+      return
+    }
+    if (askProc.running) return
     root.history = Model.remember(root.history, question, 20)
     save()
     if (panel.loadedContent) panel.loadedContent.clear()
@@ -226,12 +272,17 @@ Item {
   function toggleVoice() {
     root.voice = !root.voice
     save()
-    if (!root.voice) root.endLive()
+    if (root.mode === "agent") {
+      Quickshell.execDetached([root.helper].concat(Model.audioCommand(root.voice)))
+    } else if (!root.voice) {
+      root.endLive()
+    }
   }
 
   function toggleLive() {
     if (liveProc.running) root.endLive()
     else {
+      if (root.mode !== "live") root.setMode("live")
       if (!root.voice) { root.voice = true; save() }
       root.startLive("")
     }
@@ -257,7 +308,10 @@ Item {
     text: "\u{F0674}"
     active: root.open
     activeColor: Commons.Color.accent
-    tooltipText: root.open ? "" : "Gemini" + (root.voice ? " · Voice chat on" : " · Voice chat off") + "\nRight-click to switch voice chat"
+    tooltipText: root.open ? ""
+      : root.mode === "agent"
+        ? "Gemini Agent" + (root.voice ? " · Voice on" : " · Voice muted") + "\nRight-click to mute or unmute"
+        : "Gemini Live" + (root.voice ? " · Voice chat on" : " · Voice chat off") + "\nRight-click to switch voice chat"
     onPressed: function(button) {
       if (button === Qt.RightButton) {
         root.toggleVoice()
@@ -287,6 +341,7 @@ Item {
         property alias hovered: cardHover.hovered
         ink: Commons.Color.popups.text
         fontName: root.fontName
+        mode: root.mode
         voice: root.voice
         history: root.history
         messages: root.messages
@@ -298,11 +353,15 @@ Item {
         bargeIn: !!(root.status && root.status.barge_in)
         agentReady: Model.ready(root.status)
         voiceReady: !root.status || !!root.status.voice
+        wtypeReady: !root.status || !root.status.webapp || root.status.webapp.wtype !== false
 
         onSend: function(text) { root.send(text) }
         onStop: root.stop()
         onNewChat: root.newChat()
         onSetup: root.setup()
+        onOpenAgent: root.openAgent()
+        onSelectMode: function(next) { root.setMode(next) }
+        onToggleMode: root.toggleMode()
         onToggleVoice: root.toggleVoice()
         onListen: root.toggleLive()
         onCloseRequested: root.close()
