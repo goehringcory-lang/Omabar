@@ -69,8 +69,9 @@ class FakeLive:
     then answers typed text and the first burst of microphone audio with a
     transcript and a short clip of 24 kHz audio."""
 
-    def __init__(self, reject=None, close_after_setup=False):
+    def __init__(self, reject=None, close_after_setup=False, refuse_models=()):
         self.reject = reject
+        self.refuse_models = refuse_models
         self.close_after_setup = close_after_setup
         self.seen = []
         self.connections = 0
@@ -159,6 +160,9 @@ class FakeLive:
                 message = json.loads(data)
                 self.seen.append(message)
                 if "setup" in message:
+                    if message["setup"]["model"] in self.refuse_models:
+                        self._send(conn, struct.pack("!H", 1011) + b"You exceeded your current quota, please check your plan and billing details.", opcode=0x8)
+                        return
                     if self.reject:
                         self._send(conn, struct.pack("!H", 1007) + self.reject.encode(), opcode=0x8)
                         return
@@ -352,6 +356,45 @@ class AskHelperTest(unittest.TestCase):
         error = [e for e in events if e["t"] == "error"][0]
         self.assertTrue(error["setup"])
         self.assertEqual(events[-1]["state"], "ended")
+
+    def test_live_tries_the_next_model_when_one_is_out_of_quota(self):
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key")
+        server = self.live(refuse_models=("models/gemini-3.8-live",))
+        proc, events = self.start_live(server)
+        self.wait_for(events, lambda e: e["t"] == "turn")
+        self.end(proc)
+        models = [m["setup"]["model"] for m in server.seen if "setup" in m]
+        self.assertEqual(models[:2], ["models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"])
+        self.assertNotIn("error", [e["t"] for e in events])
+
+    def test_live_shows_googles_words_and_still_answers_a_typed_message(self):
+        _, url = self.gemini()
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key", live_model="gemini-3.8-live")
+        server = self.live(refuse_models=("models/gemini-3.8-live",))
+        proc = subprocess.Popen([sys.executable, HELPER, "live", "--", "hello"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True,
+                                env=dict(self.env, OMABAR_LIVE_URL=server.url, OMABAR_GEMINI_URL=url))
+        out = proc.stdout.read()   # stdin stays open, as in the bar
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        error = [e for e in events if e["t"] == "error"][0]
+        self.assertIn("usage limit", error["text"])
+        self.assertIn("You exceeded your current quota", error["text"])
+        self.assertIn({"t": "delta", "text": "Hello "}, events)
+        self.assertIn({"t": "turn"}, events)
+
+    def test_check_reports_each_model(self):
+        self.configure(gemini_key="good-key")
+        server = self.live(refuse_models=("models/gemini-3.8-live",))
+        _, url = self.gemini()
+        result = self.run_helper("check", OMABAR_LIVE_URL=server.url, OMABAR_GEMINI_URL=url)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gemini-3.8-live: refused (code 1011) You exceeded your current quota", result.stdout)
+        self.assertIn("gemini-3.1-flash-live-preview: opens", result.stdout)
+        self.assertIn("works: Hello from Gemini.", result.stdout)
 
     def test_live_without_a_key_asks_for_setup(self):
         self.stub("parecord", "pacat")

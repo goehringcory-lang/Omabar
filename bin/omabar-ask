@@ -7,6 +7,7 @@ in the bar's drop-down. Nothing opens in a browser.
     omabar-ask reset                        forget the conversation
     omabar-ask status                       what is set up, as JSON
     omabar-ask setup                        add the Gemini key, in a terminal
+    omabar-ask check                        test the key with Gemini Live and typed chat
 
 Voice chat is Gemini Live: one connection that hears your microphone and
 answers in a natural voice, so there is no separate dictation or text-to-speech
@@ -63,6 +64,9 @@ import urllib.request
 GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
 LIVE_MODEL = "gemini-3.8-live"
+# Tried in order when a model can't be opened with your key (not found, not
+# on your plan, or out of quota), unless you set live_model yourself.
+LIVE_FALLBACKS = ["gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025"]
 LIVE_VOICE = "Kore"
 LIVE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 IDLE_SECONDS = 90
@@ -509,8 +513,15 @@ def live_url(key):
     return base + ("&" if "?" in base else "?") + "key=" + urllib.parse.quote(key, safe="")
 
 
-def live_setup(cfg, turns, handle="", search=True):
-    model = str(cfg.get("live_model") or LIVE_MODEL)
+def live_models(cfg):
+    chosen = cfg.get("live_model")
+    if isinstance(chosen, str) and chosen.strip():
+        return [chosen.strip()]
+    return list(LIVE_FALLBACKS)
+
+
+def live_setup(cfg, turns, handle="", search=True, model=None):
+    model = str(model or cfg.get("live_model") or LIVE_MODEL)
     setup = {
         "model": model if model.startswith("models/") else "models/" + model,
         "generationConfig": {
@@ -528,40 +539,75 @@ def live_setup(cfg, turns, handle="", search=True):
     return {"setup": setup}
 
 
+QUOTA = re.compile(r"quota|rate.?limit|resource.?exhausted|too many requests|billing", re.I)
+KEY = re.compile(r"api.?key|unauthori[sz]ed|credential", re.I)
+MISSING = re.compile(r"not found|not supported|unsupported|permission|access", re.I)
+
+
+def describe(error):
+    reason = (error.reason or "").strip()
+    return reason or "connection closed with code %s" % error.code
+
+
 def explain_close(error):
-    """(what to tell the user, whether setup would fix it)."""
-    reason = error.reason or ""
-    if re.search(r"api.?key|permission|unauthori[sz]ed|credential", reason, re.I) or error.code in (401, 403):
-        return "Gemini didn't accept the API key.", True
-    if error.code == 404 or re.search(r"not found|not supported", reason, re.I):
-        return "Gemini Live couldn't open the voice model (%s). %s" % (
-            reason or "not found", "Set live_model in ~/.config/omabar/agent.json to one your key can use."), False
-    if re.search(r"quota|rate|exhausted", reason, re.I) or error.code == 429:
-        return "Gemini is rate limited right now. Try again in a moment.", False
-    return "Gemini Live stopped: %s" % (reason or "the connection dropped (%s)" % error.code), False
+    """(what to tell the user, whether setup would fix it). Google's own
+    words always come along, so the real cause is never hidden."""
+    said = describe(error)
+    if KEY.search(error.reason or "") or error.code in (401,):
+        return "Gemini didn't accept the API key. Google said: %s" % said, True
+    if QUOTA.search(error.reason or "") or error.code == 429:
+        return "Gemini Live turned the key away for its usage limit. Google said: %s" % said, False
+    if error.code in (403, 404) or MISSING.search(error.reason or ""):
+        return "Gemini Live couldn't open the voice model. Google said: %s" % said, False
+    return "Gemini Live stopped. Google said: %s" % said, False
 
 
-def check_live(cfg, timeout=15):
-    """None when a Live connection opens with this key, else what went wrong."""
-    key = gemini_key(cfg)
-    if not key:
-        return "No Gemini API key yet."
+def worth_another_model(error):
+    """True when a different Live model might open where this one didn't."""
+    if KEY.search(error.reason or ""):
+        return False
+    return bool(QUOTA.search(error.reason or "") or MISSING.search(error.reason or "")
+                or error.code in (403, 404, 429, 1007, 1008))
+
+
+def open_live(cfg, model, timeout=15, search=True):
+    """None when this model opens with the key, else the Closed error."""
+    ws = WebSocket(live_url(gemini_key(cfg)), timeout)
+    ws.sock.settimeout(timeout)
     try:
-        ws = WebSocket(live_url(key), timeout)
-        ws.sock.settimeout(timeout)
-        try:
-            ws.send(live_setup(cfg, []))
-            while True:
-                message = ws.recv()
-                data = json.loads(message) if message else {}
-                if isinstance(data, dict) and "setupComplete" in data:
-                    return None
-        finally:
-            ws.close()
+        ws.send(live_setup(cfg, [], model=model, search=search))
+        while True:
+            message = ws.recv()
+            data = json.loads(message) if message else {}
+            if isinstance(data, dict) and "setupComplete" in data:
+                return None
     except Closed as error:
-        return explain_close(error)[0]
+        return error
+    finally:
+        ws.close()
+
+
+def check_live(cfg, timeout=15, report=None):
+    """None when a Live model opens with this key, else what went wrong.
+    report(model, error_or_None) hears about each model tried."""
+    if not gemini_key(cfg):
+        return "No Gemini API key yet."
+    last = None
+    try:
+        for model in live_models(cfg):
+            error = open_live(cfg, model, timeout)
+            if error is not None and re.search(r"tool|search", error.reason or "", re.I):
+                error = open_live(cfg, model, timeout, search=False)
+            if report:
+                report(model, error)
+            if error is None:
+                return None
+            last = error
+            if not worth_another_model(error):
+                break
     except (OSError, ValueError) as error:
         return "Couldn't reach Gemini: %s" % error
+    return explain_close(last)[0]
 
 
 class LiveChat:
@@ -583,6 +629,8 @@ class LiveChat:
         self.reason = ""
         self.handle = ""
         self.search = True
+        self.models = live_models(cfg)
+        self.typed = bool(self.pending)
         self.awaiting = False       # a question is out and no answer has finished
         self.hushed = False         # the rest of this answer goes unplayed
         self.last = time.monotonic()
@@ -755,10 +803,33 @@ class LiveChat:
             self._remember()
             emit("turn")
 
+    def _answer_typed(self):
+        """Voice chat couldn't start: a typed message still gets a written
+        answer from the regular Gemini API, so the box isn't a dead end."""
+        if not self.typed or self.ready:
+            return
+        with self.lock:
+            question = "".join(self.heard).strip() or (self.pending[0] if self.pending else "")
+            self.heard, self.answer = [], []
+        self.pending = []
+        if not question:
+            return
+        said = []
+
+        def on_text(text):
+            said.append(text)
+            emit("delta", text=text)
+        try:
+            ask_gemini(question, self.session, self.cfg, False, on_text)
+        except AgentError:
+            return
+        add_turn(self.session, question, "".join(said))
+        emit("turn")
+
     def _connect(self):
         ws = WebSocket(live_url(self.key))
         self.ws = ws
-        ws.send(live_setup(self.cfg, self.session["turns"], self.handle, self.search))
+        ws.send(live_setup(self.cfg, self.session["turns"], self.handle, self.search, self.models[0]))
         return ws
 
     def run(self):
@@ -801,8 +872,14 @@ class LiveChat:
                     # A model without Google Search: go on without it.
                     self.search = False
                     continue
+                if not was_ready and not self.handle and len(self.models) > 1 and worth_another_model(error):
+                    # This model isn't open to the key; try the next one.
+                    self.models.pop(0)
+                    self.search = True
+                    continue
                 text, setup = explain_close(error)
                 emit("error", text=text, setup=setup)
+                self._answer_typed()
                 code = 2
                 break
             except OSError:
@@ -897,6 +974,28 @@ def cmd_reset():
     return 0
 
 
+def print_check(model, error):
+    if error is None:
+        print("  %s: opens" % model)
+    else:
+        print("  %s: refused (code %s) %s" % (model, error.code, describe(error)))
+
+
+def cmd_check():
+    cfg = config()
+    print("Checking Gemini Live with your key ...")
+    problem = check_live(cfg, report=print_check)
+    print(problem or "Voice chat is ready.")
+    print("\nTyped chat (%s) ..." % (cfg.get("gemini_model") or GEMINI_MODEL))
+    try:
+        said = []
+        ask_gemini("Reply with just the word ok.", {"turns": []}, cfg, False, said.append)
+        print("  works: %s" % "".join(said).strip()[:60])
+    except AgentError as error:
+        print("  refused: %s" % error)
+    return 0 if problem is None else 2
+
+
 def cmd_setup():
     cfg = config()
     print("Omabar agent setup (Gemini)\n")
@@ -915,7 +1014,7 @@ def cmd_setup():
 
     if gemini_key(cfg):
         print("\nChecking Gemini Live ...")
-        problem = check_live(cfg)
+        problem = check_live(cfg, report=print_check)
         print("  " + (problem or "Connected. Voice chat is ready."))
 
     mic, speaker = mic_command(cfg), speaker_command(cfg)
@@ -944,9 +1043,11 @@ def main(argv):
         return 0
     if action == "setup":
         return cmd_setup()
+    if action == "check":
+        return cmd_check()
     if action in ("hush", "speak"):
         return 0   # from the old voice chain; nothing to do now
-    print("Usage: omabar-ask <live|ask|reset|status|setup> ...", file=sys.stderr)
+    print("Usage: omabar-ask <live|ask|reset|status|setup|check> ...", file=sys.stderr)
     return 1
 
 
