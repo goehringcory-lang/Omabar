@@ -1,14 +1,19 @@
-"""Checks for bin/omabar-ask with stand-in agents and voices. From the
-repository root:
+"""Checks for bin/omabar-ask against stand-in Gemini servers (the REST text
+chat and a small Gemini Live WebSocket server), a stand-in microphone and a
+stand-in speaker. From the repository root:
 
     python3 -m unittest discover -s tests
 """
+import base64
+import hashlib
 import http.server
 import json
 import os
 import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,32 +23,23 @@ import unittest
 
 HELPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "omabar-ask")
 
-# A stand-in `claude`: logs how it was called and streams a canned answer.
-FAKE_CLAUDE = r'''#!/usr/bin/env python3
-import json, os, sys, time
-stub = os.environ["STUB"]
-with open(os.path.join(stub, "claude.log"), "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.getcwd()}) + "\n")
-if os.path.exists(os.path.join(stub, "claude_fails")):
-    print(json.dumps({"type": "result", "is_error": True, "result": "Not logged in · Please run /login", "session_id": "s-1"}))
-    sys.exit(1)
-def out(obj):
-    print(json.dumps(obj), flush=True)
-out({"type": "system", "subtype": "init", "session_id": "s-1"})
-for piece in ["It is ", "sunny. ", "Take a hat."]:
-    out({"type": "stream_event", "session_id": "s-1", "parent_tool_use_id": None,
-         "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": piece}}})
-    if os.path.exists(os.path.join(stub, "claude_slow")):
-        time.sleep(30)
-out({"type": "result", "subtype": "success", "is_error": False, "result": "It is sunny. Take a hat.", "session_id": "s-1"})
+# A microphone that says something loud for a moment, then stays quiet.
+FAKE_MIC = r'''#!/usr/bin/env python3
+import math, struct, sys, time
+loud = struct.pack("<1600h", *[int(9000 * math.sin(i / 3.0)) for i in range(1600)])
+quiet = bytes(3200)
+n = 0
+while True:
+    sys.stdout.buffer.write(loud if n < 5 else quiet)
+    sys.stdout.buffer.flush()
+    n += 1
+    time.sleep(0.05)
 '''
 
-STUBS = {
-    "claude": FAKE_CLAUDE,
-    "piper": '#!/bin/bash\necho "piper $* <<$(cat)>>" >> "$STUB/voice.log"\nwhile [[ $# -gt 0 ]]; do [[ $1 == -f ]] && : > "$2"; shift; done\n',
-    "pw-play": '#!/bin/bash\necho "play" >> "$STUB/voice.log"\n[[ -f "$STUB/play_slow" ]] && sleep 30\nexit 0\n',
-    "espeak-ng": '#!/bin/bash\necho "espeak <<$(cat)>>" >> "$STUB/voice.log"\n',
-}
+# A speaker that keeps what it was asked to play.
+FAKE_SPEAKER = '#!/bin/bash\ncat >> "$STUB/played.raw"\n'
+
+STUBS = {"parecord": FAKE_MIC, "pacat": FAKE_SPEAKER}
 
 
 class GeminiHandler(http.server.BaseHTTPRequestHandler):
@@ -66,6 +62,121 @@ class GeminiHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class FakeLive:
+    """Just enough of Gemini Live: a WebSocket that takes a setup message,
+    then answers typed text and the first burst of microphone audio with a
+    transcript and a short clip of 24 kHz audio."""
+
+    def __init__(self, reject=None, close_after_setup=False):
+        self.reject = reject
+        self.close_after_setup = close_after_setup
+        self.seen = []
+        self.connections = 0
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(4)
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def url(self):
+        return "ws://127.0.0.1:%d/ws/live" % self.port
+
+    def close(self):
+        self.server.close()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self._serve, args=(conn, self.connections), daemon=True).start()
+
+    @staticmethod
+    def _read(conn, size, buf):
+        while len(buf[0]) < size:
+            more = conn.recv(65536)
+            if not more:
+                raise EOFError
+            buf[0] += more
+        out, buf[0] = buf[0][:size], buf[0][size:]
+        return out
+
+    def _recv(self, conn, buf):
+        first, second = self._read(conn, 2, buf)
+        size = second & 0x7F
+        if size == 126:
+            size = struct.unpack("!H", self._read(conn, 2, buf))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", self._read(conn, 8, buf))[0]
+        assert second & 0x80, "client frames must be masked"
+        mask = self._read(conn, 4, buf)
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(self._read(conn, size, buf)))
+        return first & 0x0F, data
+
+    @staticmethod
+    def _send(conn, obj, opcode=0x2):
+        data = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        head = bytes([0x80 | opcode])
+        if len(data) < 126:
+            head += bytes([len(data)])
+        elif len(data) < 65536:
+            head += bytes([126]) + struct.pack("!H", len(data))
+        else:
+            head += bytes([127]) + struct.pack("!Q", len(data))
+        conn.sendall(head + data)
+
+    def _answer(self, conn, heard, said):
+        if heard:
+            self._send(conn, {"serverContent": {"inputTranscription": {"text": heard}}})
+        clip = base64.b64encode(bytes(4800)).decode()   # 0.1 s of silence at 24 kHz
+        self._send(conn, {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": clip}}]}}})
+        self._send(conn, {"serverContent": {"outputTranscription": {"text": said}}})
+        self._send(conn, {"serverContent": {"turnComplete": True}})
+
+    def _serve(self, conn, number):
+        buf = [b""]
+        try:
+            while b"\r\n\r\n" not in buf[0]:
+                buf[0] += conn.recv(4096)
+            head, buf[0] = buf[0].split(b"\r\n\r\n", 1)
+            lines = head.decode().split("\r\n")
+            self.path = lines[0].split(" ")[1]
+            key = [l.split(":", 1)[1].strip() for l in lines if l.lower().startswith("sec-websocket-key")][0]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
+            heard_audio = False
+            while True:
+                opcode, data = self._recv(conn, buf)
+                if opcode == 0x8:
+                    return
+                message = json.loads(data)
+                self.seen.append(message)
+                if "setup" in message:
+                    if self.reject:
+                        self._send(conn, struct.pack("!H", 1007) + self.reject.encode(), opcode=0x8)
+                        return
+                    self._send(conn, {"setupComplete": {}})
+                    self._send(conn, {"sessionResumptionUpdate": {"resumable": True, "newHandle": "handle-%d" % number}})
+                    if self.close_after_setup and number == 1:
+                        self._send(conn, {"goAway": {"timeLeft": "0s"}})
+                    continue
+                realtime = message.get("realtimeInput") or {}
+                if realtime.get("text"):
+                    self._answer(conn, None, "You typed " + realtime["text"] + ".")
+                elif realtime.get("audio") and not heard_audio:
+                    heard_audio = True
+                    self._answer(conn, "what time is it", "It's noon.")
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            conn.close()
 
 
 class AskHelperTest(unittest.TestCase):
@@ -91,12 +202,6 @@ class AskHelperTest(unittest.TestCase):
                 handle.write(STUBS[name])
             os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
 
-    def voice(self):
-        self.stub("piper", "pw-play")
-        voices = os.path.join(self.tmp, "data", "omabar", "voices")
-        os.makedirs(voices)
-        open(os.path.join(voices, "en_US-test.onnx"), "w").close()
-
     def configure(self, **values):
         path = os.path.join(self.tmp, "config", "omabar")
         os.makedirs(path, exist_ok=True)
@@ -110,15 +215,12 @@ class AskHelperTest(unittest.TestCase):
     def events(self, result):
         return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
-    def read(self, name):
+    def read(self, name, mode="r"):
         try:
-            with open(os.path.join(self.tmp, name)) as handle:
+            with open(os.path.join(self.tmp, name), mode) as handle:
                 return handle.read()
         except OSError:
-            return ""
-
-    def claude_calls(self):
-        return [json.loads(line) for line in self.read("claude.log").splitlines()]
+            return "" if mode == "r" else b""
 
     def gemini(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GeminiHandler)
@@ -129,138 +231,181 @@ class AskHelperTest(unittest.TestCase):
         url = "http://127.0.0.1:%d/v1beta/models/{model}:streamGenerateContent?alt=sse" % server.server_address[1]
         return server, url
 
-    # ── Claude through Claude Code ───────────────────────────────────────
-    def test_claude_streams_the_answer_and_never_opens_a_browser(self):
-        self.stub("claude")
-        result = self.run_helper("ask", "--agent", "claude", "--", "what's the weather?")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        events = self.events(result)
-        self.assertEqual("".join(e["text"] for e in events if e["t"] == "delta"), "It is sunny. Take a hat.")
-        self.assertEqual(events[-1]["t"], "done")
-        call = self.claude_calls()[0]
-        self.assertEqual(call["stdin"], "what's the weather?")
-        self.assertIn("-p", call["argv"])
-        self.assertIn("stream-json", call["argv"])
-        self.assertNotIn("--resume", call["argv"])
-        # It runs in a folder of its own, not in a project.
-        self.assertTrue(call["cwd"].startswith(os.path.join(self.tmp, "run")))
+    def live(self, **options):
+        server = FakeLive(**options)
+        self.addCleanup(server.close)
+        return server
 
-    def test_follow_up_continues_the_same_conversation_until_reset(self):
-        self.stub("claude")
-        self.run_helper("ask", "--agent", "claude", "--", "first")
-        self.run_helper("ask", "--agent", "claude", "--", "second")
-        self.run_helper("reset")
-        self.run_helper("ask", "--agent", "claude", "--", "third")
-        calls = self.claude_calls()
-        self.assertNotIn("--resume", calls[0]["argv"])
-        self.assertEqual(calls[1]["argv"][calls[1]["argv"].index("--resume") + 1], "s-1")
-        self.assertNotIn("--resume", calls[2]["argv"])
+    def start_live(self, server, *args):
+        proc = subprocess.Popen([sys.executable, HELPER, "live"] + list(args),
+                                env=dict(self.env, OMABAR_LIVE_URL=server.url),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        events = []
+        lock = threading.Lock()
 
-    def test_sign_in_failure_asks_for_setup(self):
-        self.stub("claude")
-        open(os.path.join(self.tmp, "claude_fails"), "w").close()
-        result = self.run_helper("ask", "--agent", "claude", "--", "hello")
-        self.assertEqual(result.returncode, 2)
-        event = self.events(result)[-1]
-        self.assertEqual(event["t"], "error")
-        self.assertIn("Not logged in", event["text"])
-        self.assertTrue(event["setup"])
+        def pump():
+            for line in proc.stdout:
+                with lock:
+                    events.append(json.loads(line))
+        threading.Thread(target=pump, daemon=True).start()
+        return proc, events
 
-    def test_no_agent_set_up_says_so(self):
-        result = self.run_helper("ask", "--agent", "claude", "--", "hello")
-        event = self.events(result)[-1]
-        self.assertEqual((event["t"], event["setup"]), ("error", True))
-        status = json.loads(self.run_helper("status").stdout)
-        self.assertFalse(status["agents"]["claude"]["ready"])
-        self.assertFalse(status["agents"]["gemini"]["ready"])
-        self.assertEqual(status["voice"], "")
-
-    # ── voice ────────────────────────────────────────────────────────────
-    def test_voice_chat_reads_the_answer_aloud(self):
-        self.stub("claude")
-        self.voice()
-        result = self.run_helper("ask", "--agent", "claude", "--voice", "--", "weather?")
-        events = self.events(result)
-        self.assertIn("done", [e["t"] for e in events])
-        self.assertIn({"t": "speak", "on": True}, events)
-        self.assertEqual(events[-1], {"t": "speak", "on": False})
-        log = self.read("voice.log")
-        spoken = " ".join(part.split(">>")[0] for part in log.split("<<")[1:])
-        self.assertEqual(" ".join(spoken.split()), "It is sunny. Take a hat.")
-        self.assertIn("play", log)
-        self.assertIn("en_US-test.onnx", log)
-        # The agent is told it is being read aloud.
-        prompt = self.claude_calls()[0]["argv"]
-        self.assertIn("read aloud", prompt[prompt.index("--system-prompt") + 1])
-
-    def test_voice_off_says_nothing(self):
-        self.stub("claude")
-        self.voice()
-        result = self.run_helper("ask", "--agent", "claude", "--", "weather?")
-        self.assertNotIn("speak", [e["t"] for e in self.events(result)])
-        self.assertEqual(self.read("voice.log"), "")
-
-    def test_falls_back_to_espeak_and_strips_markdown(self):
-        self.stub("espeak-ng")
-        result = self.run_helper("speak", "**Bold** point: see [the docs](https://example.com) and `code`.")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("espeak <<Bold point: see the docs and code.>>", self.read("voice.log"))
-        self.assertEqual(json.loads(self.run_helper("status").stdout)["voice"], "espeak-ng")
-
-    def test_hush_stops_the_voice_but_not_the_answer(self):
-        self.stub("claude")
-        self.voice()
-        open(os.path.join(self.tmp, "play_slow"), "w").close()
-        proc = subprocess.Popen([sys.executable, HELPER, "ask", "--agent", "claude", "--voice", "--", "weather?"],
-                                env=self.env, stdout=subprocess.PIPE, text=True)
-        deadline = time.time() + 15
-        while "play" not in self.read("voice.log") and time.time() < deadline:
+    def wait_for(self, events, test, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(test(e) for e in list(events)):
+                return
             time.sleep(0.05)
-        self.run_helper("hush")
-        out, _ = proc.communicate(timeout=10)
-        events = [json.loads(line) for line in out.splitlines()]
-        self.assertEqual("".join(e["text"] for e in events if e["t"] == "delta"), "It is sunny. Take a hat.")
-        self.assertEqual(events[-1], {"t": "speak", "on": False})
+        self.fail("never saw the event; got %r" % events)
 
-    def test_stopping_ends_the_agent_and_keeps_what_was_said(self):
-        self.stub("claude")
-        open(os.path.join(self.tmp, "claude_slow"), "w").close()
-        proc = subprocess.Popen([sys.executable, HELPER, "ask", "--agent", "claude", "--", "weather?"],
-                                env=self.env, stdout=subprocess.PIPE, text=True)
-        self.assertEqual(json.loads(proc.stdout.readline())["text"], "It is ")
+    def end(self, proc):
+        proc.stdin.write(json.dumps({"end": True}) + "\n")
+        proc.stdin.flush()
+        return proc.wait(timeout=10)
+
+    # ── voice chat: Gemini Live ──────────────────────────────────────────
+    def test_live_hears_the_microphone_and_answers_aloud(self):
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key", live_voice="Puck")
+        server = self.live()
+        proc, events = self.start_live(server)
+        self.wait_for(events, lambda e: e["t"] == "turn")
+        self.wait_for(events, lambda e: e.get("state") == "speaking")
+        self.wait_for(events, lambda e: e.get("state") == "listening")
+        self.assertEqual(self.end(proc), 0)
+
+        setup = server.seen[0]["setup"]
+        self.assertEqual(setup["model"], "models/gemini-3.8-live")
+        self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
+        self.assertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Puck")
+        self.assertIn("inputAudioTranscription", setup)
+        self.assertIn("outputAudioTranscription", setup)
+        self.assertEqual(setup["tools"], [{"googleSearch": {}}])
+        self.assertIn("key=good-key", server.path)
+        audio = [m for m in server.seen if (m.get("realtimeInput") or {}).get("audio")]
+        self.assertEqual(audio[0]["realtimeInput"]["audio"]["mimeType"], "audio/pcm;rate=16000")
+        self.assertEqual(len(base64.b64decode(audio[0]["realtimeInput"]["audio"]["data"])), 3200)
+
+        kinds = [e["t"] for e in events]
+        self.assertIn({"t": "heard", "text": "what time is it"}, events)
+        self.assertIn({"t": "delta", "text": "It's noon."}, events)
+        self.assertLess(kinds.index("heard"), kinds.index("delta"))
+        self.assertIn({"t": "live", "state": "connecting"}, events)
+        self.assertIn({"t": "live", "state": "listening"}, events)
+        self.assertEqual(events[-1]["t"], "live")
+        self.assertEqual(events[-1]["state"], "ended")
+        time.sleep(0.2)
+        self.assertEqual(len(self.read("played.raw", "rb")), 4800)
+        # What was said is kept for follow-ups, privately.
+        path = os.path.join(self.tmp, "run", "omabar-ask", "gemini.json")
+        self.assertEqual([t["text"] for t in json.load(open(path))["turns"]], ["what time is it", "It's noon."])
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_live_typed_message_is_answered_aloud(self):
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key")
+        server = self.live()
+        proc, events = self.start_live(server, "--", "hello there")
+        self.wait_for(events, lambda e: e.get("text") == "You typed hello there.")
+        proc.stdin.write(json.dumps({"text": "and again"}) + "\n")
+        proc.stdin.flush()
+        self.wait_for(events, lambda e: e.get("text") == "You typed and again.")
+        self.end(proc)
+        texts = [m["realtimeInput"]["text"] for m in server.seen if (m.get("realtimeInput") or {}).get("text")]
+        self.assertEqual(texts, ["hello there", "and again"])
+
+    def test_live_knows_the_earlier_typed_conversation(self):
+        _, url = self.gemini()
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key")
+        self.run_helper("ask", "--", "remember the word pineapple", OMABAR_GEMINI_URL=url)
+        server = self.live()
+        proc, events = self.start_live(server)
+        self.wait_for(events, lambda e: e["t"] == "turn")
+        self.end(proc)
+        prompt = server.seen[0]["setup"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("User: remember the word pineapple", prompt)
+        self.assertIn("You: Hello from Gemini.", prompt)
+
+    def test_live_moves_to_a_new_connection_when_told_to(self):
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key")
+        server = self.live(close_after_setup=True)
+        proc, events = self.start_live(server)
+        self.wait_for(events, lambda e: e["t"] == "turn")
+        self.end(proc)
+        setups = [m["setup"] for m in server.seen if "setup" in m]
+        self.assertGreaterEqual(len(setups), 2)
+        self.assertEqual(setups[1]["sessionResumption"], {"handle": "handle-1"})
+        self.assertNotIn("error", [e["t"] for e in events])
+
+    def test_live_bad_key_asks_for_setup(self):
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="wrong")
+        server = self.live(reject="API key not valid. Please pass a valid API key.")
+        proc, events = self.start_live(server)
+        self.assertEqual(proc.wait(timeout=10), 2)
+        time.sleep(0.1)
+        error = [e for e in events if e["t"] == "error"][0]
+        self.assertTrue(error["setup"])
+        self.assertEqual(events[-1]["state"], "ended")
+
+    def test_live_without_a_key_asks_for_setup(self):
+        self.stub("parecord", "pacat")
+        server = self.live()
+        proc, events = self.start_live(server)
+        self.assertEqual(proc.wait(timeout=10), 2)
+        time.sleep(0.1)
+        self.assertEqual(events[0], {"t": "error", "text": "Gemini needs an API key.", "setup": True})
+        self.assertEqual(server.connections, 0)
+
+    def test_stopping_live_ends_cleanly(self):
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key")
+        server = self.live()
+        proc, events = self.start_live(server)
+        self.wait_for(events, lambda e: e.get("state") == "listening")
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
-        proc.stdout.close()
-        saved = json.loads(self.read("run/omabar-ask/claude.json"))
-        self.assertEqual([t["text"] for t in saved["turns"]], ["weather?", "It is "])
-        self.assertEqual(saved["claude_session"], "s-1")
+        self.assertEqual(proc.wait(timeout=10), 0)
+        time.sleep(0.1)
+        self.assertEqual(events[-1]["state"], "ended")
 
-    # ── Gemini ───────────────────────────────────────────────────────────
+    def test_status_reports_gemini_and_the_microphone(self):
+        status = json.loads(self.run_helper("status").stdout)
+        self.assertEqual(list(status["agents"]), ["gemini"])
+        self.assertFalse(status["agents"]["gemini"]["ready"])
+        self.stub("parecord", "pacat")
+        self.configure(gemini_key="good-key")
+        status = json.loads(self.run_helper("status").stdout)
+        self.assertTrue(status["agents"]["gemini"]["ready"])
+        self.assertEqual((status["voice"], status["mic"], status["speaker"]), ("live", "parecord", "pacat"))
+
+    # ── typed chat (Voice chat off) ──────────────────────────────────────
     def test_gemini_streams_and_sends_the_history(self):
         server, url = self.gemini()
         self.configure(gemini_key="good-key")
-        first = self.run_helper("ask", "--agent", "gemini", "--", "hi", OMABAR_GEMINI_URL=url)
+        first = self.run_helper("ask", "--", "hi", OMABAR_GEMINI_URL=url)
         self.assertEqual("".join(e["text"] for e in self.events(first) if e["t"] == "delta"), "Hello from Gemini.")
-        self.run_helper("ask", "--agent", "gemini", "--", "and again", OMABAR_GEMINI_URL=url)
+        self.assertEqual(self.events(first)[-1], {"t": "done"})
+        self.run_helper("ask", "--", "and again", OMABAR_GEMINI_URL=url)
         contents = server.seen[1]["body"]["contents"]
         self.assertEqual([(c["role"], c["parts"][0]["text"]) for c in contents],
                          [("user", "hi"), ("model", "Hello from Gemini."), ("user", "and again")])
         self.assertIn("gemini-3.8-flash", server.seen[0]["path"])
-        self.assertTrue(json.loads(self.run_helper("status").stdout)["agents"]["gemini"]["ready"])
+        self.run_helper("reset")
+        self.run_helper("ask", "--", "fresh", OMABAR_GEMINI_URL=url)
+        self.assertEqual(len(server.seen[2]["body"]["contents"]), 1)
 
     def test_gemini_bad_key_asks_for_setup(self):
         _, url = self.gemini()
         self.configure(gemini_key="wrong")
-        event = self.events(self.run_helper("ask", "--agent", "gemini", "--", "hi", OMABAR_GEMINI_URL=url))[-1]
+        event = self.events(self.run_helper("ask", "--", "hi", OMABAR_GEMINI_URL=url))[-1]
         self.assertEqual(event["t"], "error")
         self.assertTrue(event["setup"])
         self.assertIn("API key not valid", event["text"])
-
-    def test_conversation_file_is_private(self):
-        self.stub("claude")
-        self.run_helper("ask", "--agent", "claude", "--", "secret plans")
-        mode = os.stat(os.path.join(self.tmp, "run", "omabar-ask", "claude.json")).st_mode
-        self.assertEqual(stat.S_IMODE(mode), 0o600)
 
 
 if __name__ == "__main__":

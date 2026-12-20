@@ -20,64 +20,80 @@ def call(fn, *args):
     return json.loads(out) if out else None
 
 
+def play(messages, *events):
+    out = {"messages": messages}
+    for event in events:
+        out = call("apply", out["messages"], json.dumps(event))
+    return out
+
+
+def plain(messages):
+    return [(m["role"], m["text"]) for m in messages]
+
+
 @unittest.skipUnless(NODE, "node is not installed")
 class AskModelTest(unittest.TestCase):
-    def test_gemini_and_claude_are_offered_gemini_first(self):
-        self.assertEqual(call("agentIds"), ["gemini", "claude"])
-        self.assertEqual(call("agent", "nonsense")["id"], "gemini")
-        self.assertEqual(call("pick", None, call("shown", None)), "gemini")
-        # A choice saved by the older browser-window box still means Claude.
-        self.assertEqual(call("agent", "duet")["id"], "claude")
-        self.assertEqual([a["id"] for a in call("shown", ["duet", "gemini", "duet"])], ["claude", "gemini"])
-        self.assertEqual([a["id"] for a in call("shown", ["nope"])], ["gemini", "claude"])
+    def test_commands_ask_the_helper_and_never_a_browser(self):
+        self.assertEqual(call("command", "  what's up? "), ["ask", "--", "what's up?"])
+        self.assertIsNone(call("command", "   "))
+        self.assertEqual(call("liveCommand", ""), ["live"])
+        self.assertEqual(call("liveCommand", "hi"), ["live", "--", "hi"])
+        self.assertEqual(json.loads(call("liveLine", {"text": "hi"})), {"text": "hi"})
 
-    def test_command_asks_the_helper_and_never_a_browser(self):
-        self.assertEqual(call("command", "gemini", "  what's up\r\nnext?  ", True),
-                         ["ask", "--agent", "gemini", "--voice", "--", "what's up\nnext?"])
-        self.assertEqual(call("command", "claude", "hi", False), ["ask", "--agent", "claude", "--", "hi"])
-        self.assertIsNone(call("command", "claude", "   ", True))
+    def test_ready_only_needs_a_gemini_key(self):
+        self.assertTrue(call("ready", None))
+        self.assertFalse(call("ready", {"agents": {"gemini": {"ready": False}}}))
+        self.assertTrue(call("ready", {"agents": {"gemini": {"ready": True}}}))
 
-    def test_pick_keeps_your_agent_even_before_it_is_set_up(self):
-        offered = call("shown", None)
-        self.assertEqual(call("pick", "gemini", offered), "gemini")
-        self.assertEqual(call("pick", "claude", offered), "claude")
-        self.assertEqual(call("pick", "duet", offered), "claude")
-        self.assertEqual(call("pick", "nope", offered), "gemini")
-        self.assertEqual(call("pick", "gemini", call("shown", ["claude"])), "claude")
-        # Not set up: the box shows its setup, it doesn't swap agents.
-        none = {"agents": {"claude": {"ready": True}, "gemini": {"ready": False}}}
-        self.assertFalse(call("ready", "gemini", none))
-        self.assertTrue(call("ready", "claude", none))
-        self.assertTrue(call("ready", "gemini", None))
+    def test_typed_answer_streams_into_the_conversation(self):
+        messages = call("begin", [], "weather?")
+        self.assertEqual(plain(messages), [("user", "weather?"), ("agent", "")])
+        out = play(messages, {"t": "delta", "text": "Sunny"}, {"t": "delta", "text": " today."}, {"t": "done"})
+        self.assertTrue(out["done"])
+        self.assertEqual(plain(out["messages"]), [("user", "weather?"), ("agent", "Sunny today.")])
 
-    def test_answer_streams_into_the_conversation(self):
-        messages = call("begin", [], " hello ")
-        self.assertEqual(messages, [{"role": "user", "text": "hello"}, {"role": "agent", "text": ""}])
-        step = call("apply", messages, json.dumps({"t": "delta", "text": "Hi "}))
-        step = call("apply", step["messages"], json.dumps({"t": "delta", "text": "there."}))
-        self.assertEqual(step["messages"][-1], {"role": "agent", "text": "Hi there."})
-        self.assertFalse(step["done"])
-        self.assertIsNone(step["speaking"])
-        self.assertTrue(call("apply", step["messages"], json.dumps({"t": "speak", "on": True}))["speaking"])
-        self.assertFalse(call("apply", step["messages"], json.dumps({"t": "speak", "on": False}))["speaking"])
-        self.assertTrue(call("apply", step["messages"], json.dumps({"t": "done"}))["done"])
-        # Anything that isn't one of the helper's lines changes nothing.
-        self.assertEqual(call("apply", step["messages"], "not json")["messages"], step["messages"])
+    def test_voice_chat_fills_both_sides_as_they_talk(self):
+        out = play([], {"t": "live", "state": "listening"},
+                   {"t": "heard", "text": "what time"}, {"t": "heard", "text": " is it"},
+                   {"t": "delta", "text": "It's "}, {"t": "delta", "text": "noon."}, {"t": "turn"},
+                   {"t": "heard", "text": "thanks"}, {"t": "delta", "text": "Anytime."}, {"t": "turn"})
+        self.assertEqual(plain(out["messages"]), [("user", "what time is it"), ("agent", "It's noon."),
+                                                  ("user", "thanks"), ("agent", "Anytime.")])
+        self.assertFalse(any(m.get("open") for m in out["messages"]))
+
+    def test_an_answer_after_an_interruption_starts_a_new_bubble(self):
+        out = play([], {"t": "delta", "text": "Long story"}, {"t": "interrupted"}, {"t": "delta", "text": "Sure."})
+        self.assertEqual(plain(out["messages"]), [("agent", "Long story"), ("agent", "Sure.")])
+
+    def test_typed_message_during_voice_chat(self):
+        messages = call("say", [], "  hello ")
+        out = play(messages, {"t": "delta", "text": "Hi!"}, {"t": "turn"})
+        self.assertEqual(plain(out["messages"]), [("user", "hello"), ("agent", "Hi!")])
+
+    def test_state_and_level(self):
+        self.assertEqual(play([], {"t": "live", "state": "speaking"})["state"], "speaking")
+        self.assertEqual(play([], {"t": "level", "v": 3})["level"], 1)
+        self.assertIsNone(play([], {"t": "delta", "text": "x"})["state"])
 
     def test_error_replaces_the_empty_answer_and_offers_setup(self):
-        messages = call("begin", [], "hello")
-        step = call("apply", messages, json.dumps({"t": "error", "text": "Gemini needs an API key.", "setup": True}))
-        self.assertEqual(step["messages"], [
-            {"role": "user", "text": "hello"},
-            {"role": "error", "text": "Gemini needs an API key.", "setup": True},
-        ])
-        self.assertTrue(step["done"])
-        self.assertEqual(call("settle", messages), [{"role": "user", "text": "hello"}])
+        messages = call("begin", [], "hi")
+        out = play(messages, {"t": "error", "text": "Gemini needs an API key.", "setup": True})
+        self.assertTrue(out["done"])
+        self.assertEqual(out["messages"][-1], {"role": "error", "text": "Gemini needs an API key.", "setup": True})
+        self.assertEqual(plain(out["messages"])[:1], [("user", "hi")])
+        self.assertEqual(len(out["messages"]), 2)
+
+    def test_hints(self):
+        self.assertIn("Listening", call("hint", "listening", {}))
+        self.assertIn("Esc", call("hint", "speaking", {}))
+        self.assertIn("talk over", call("hint", "speaking", {"bargeIn": True}))
+        self.assertIn("press the mic", call("hint", "", {"voice": True, "voiceReady": True}))
+        self.assertIn("Voice chat off", call("hint", "", {"voice": False}))
 
     def test_remember_keeps_recent_prompts_without_repeats(self):
-        self.assertEqual(call("remember", ["b", "a"], " a ", 20), ["a", "b"])
-        self.assertEqual(call("remember", ["b", "a"], "c", 2), ["c", "b"])
-        self.assertEqual(call("remember", ["a"], "  ", 20), ["a"])
+        history = call("remember", ["b", "a"], "a", 2)
+        self.assertEqual(history, ["a", "b"])
+        self.assertEqual(call("remember", ["x"], "  ", 3), ["x"])
 
 
 if __name__ == "__main__":
