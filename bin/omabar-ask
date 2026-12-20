@@ -1,60 +1,75 @@
 #!/usr/bin/env python3
-"""The bar's agent box (modules/OmabarAsk.qml): asks Claude or Gemini and
-streams the answer back to the drop-down, reading it aloud when voice chat
-is on. Nothing opens in a browser.
+"""The bar's agent box (modules/OmabarAsk.qml): a chat with Gemini that stays
+in the bar's drop-down. Nothing opens in a browser.
 
-    omabar-ask ask [--agent claude|gemini] [--voice] -- <question>
-    omabar-ask reset            forget the conversation
-    omabar-ask hush             stop reading the current answer aloud
-    omabar-ask status           what is set up, as JSON
-    omabar-ask speak <text>     read text aloud (voice test)
-    omabar-ask setup            set up an agent and a voice, in a terminal
+    omabar-ask live [-- <first message>]   talk with Gemini Live (voice chat)
+    omabar-ask ask -- <question>            a typed question, answered in text
+    omabar-ask reset                        forget the conversation
+    omabar-ask status                       what is set up, as JSON
+    omabar-ask setup                        add the Gemini key, in a terminal
 
-`ask` prints one JSON object per line:
+Voice chat is Gemini Live: one connection that hears your microphone and
+answers in a natural voice, so there is no separate dictation or text-to-speech
+step. You can talk hands-free while it is on; it pauses itself after a while
+of quiet. `live` reads JSON lines on stdin:
+    {"text": "..."}     a typed message, answered aloud
+    {"hush": true}      stop the current answer
+    {"end": true}       end the voice chat
+and prints one JSON object per line:
+    {"t": "live", "state": "connecting|listening|thinking|speaking|ended"}
+    {"t": "heard", "text": "..."}   more of what you said
     {"t": "delta", "text": "..."}   more of the answer
-    {"t": "speak", "on": true}      started / stopped reading aloud
-    {"t": "done"}                   the answer is complete
+    {"t": "turn"}                   the answer is complete
+    {"t": "interrupted"}            you talked over the answer
+    {"t": "level", "v": 0.0-1.0}    microphone level, while listening
     {"t": "error", "text": "...", "setup": true}
 
-Agents
-    claude  Claude Code's `claude` command when it is installed (uses your
-            Claude sign-in, no key), else the Anthropic Python SDK with an
-            API key.
-    gemini  The Gemini API with a free key from aistudio.google.com/apikey.
+`ask` (Voice chat off) prints delta lines, then {"t": "done"} or an error.
 
-Voice: Piper when it and a voice are installed, else espeak-ng or spd-say.
-Speaking back is your machine's dictation (`omarchy dictation`), run by the
-box's microphone button.
+Needs a free key from aistudio.google.com/apikey. The microphone is read with
+parecord, pw-record or arecord, and the voice played with pacat, pw-play or
+aplay, whichever is installed (PipeWire's are on Omarchy).
 
 Keys and choices live in ~/.config/omabar/agent.json (private to you):
-    gemini_key, anthropic_key, claude_model, gemini_model, piper_voice,
-    tts_command (a shell command that reads text on stdin and speaks it)
+    gemini_key, gemini_model (typed chat), live_model, live_voice,
+    barge_in (true lets you talk over answers; best with headphones),
+    idle_seconds (quiet time before voice chat pauses, default 90),
+    mic_command, speaker_command (your own raw 16 kHz in / 24 kHz out commands)
 The conversation is kept in $XDG_RUNTIME_DIR/omabar-ask until you log out.
 """
+import base64
 import datetime
 import getpass
-import glob
+import hashlib
 import json
+import math
 import os
 import queue
 import re
 import shutil
 import signal
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-CLAUDE_MODEL = "claude-opus-5-5"
 GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
-VOICE_NAME = "en_US-lessac-medium"
-VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/" + VOICE_NAME
+LIVE_MODEL = "gemini-3.8-live"
+LIVE_VOICE = "Kore"
+LIVE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+IDLE_SECONDS = 90
 KEEP_TURNS = 40
-
-AGENTS = {"claude": "Claude", "gemini": "Gemini"}
+MIC_RATE = 16000
+SPEAKER_RATE = 24000
+CHUNK = MIC_RATE * 2 // 10          # 100 ms of 16-bit mono microphone audio
 
 
 # ── where things live ─────────────────────────────────────────────────────
@@ -68,11 +83,6 @@ def runtime_dir():
     path = os.path.join(base, "omabar-ask")
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
-
-
-def voices_dir():
-    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(base, "omabar", "voices")
 
 
 def read_json(path, fallback):
@@ -103,8 +113,11 @@ EMIT_LOCK = threading.Lock()
 def emit(kind, **fields):
     fields["t"] = kind
     with EMIT_LOCK:
-        sys.stdout.write(json.dumps(fields) + "\n")
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(json.dumps(fields) + "\n")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
 
 
 class AgentError(Exception):
@@ -113,8 +126,8 @@ class AgentError(Exception):
         self.setup = setup
 
 
-# ── what the agent is told ────────────────────────────────────────────────
-def system_prompt(voice):
+# ── what Gemini is told ───────────────────────────────────────────────────
+def system_prompt(voice, turns=()):
     lines = [
         "You are the personal assistant in the user's desktop top bar. Your answer appears in a small "
         "drop-down under the bar, so keep it short and conversational: lead with the answer, and add "
@@ -123,329 +136,42 @@ def system_prompt(voice):
     ]
     if voice:
         lines.append(
-            "Your answer is also read aloud, and the user may be replying by voice, so their words can "
-            "contain transcription slips. Write the way you would speak: plain sentences, no headings, "
-            "lists, tables, emoji or code blocks unless the user asks for them."
+            "You are talking with the user out loud. Speak naturally and briefly, the way a helpful friend "
+            "would: plain sentences, no lists, headings or reading out links. If you didn't catch something, "
+            "ask. Use Google Search when the answer depends on current information."
         )
+    recent = [t for t in turns if t.get("text")][-12:]
+    if recent:
+        said = "\n".join(("User: " if t["role"] == "user" else "You: ") + t["text"].strip() for t in recent)
+        lines.append("Earlier in this conversation:\n" + said)
     return "\n\n".join(lines)
 
 
 # ── the conversation so far ───────────────────────────────────────────────
-def session_file(agent):
-    return os.path.join(runtime_dir(), agent + ".json")
+def session_file():
+    return os.path.join(runtime_dir(), "gemini.json")
 
 
-def load_session(agent):
-    data = read_json(session_file(agent), {})
+def load_session():
+    data = read_json(session_file(), {})
     turns = [t for t in data.get("turns", []) if isinstance(t, dict) and t.get("text")]
-    return {"turns": turns, "claude_session": data.get("claude_session") or ""}
+    return {"turns": turns}
 
 
-def save_session(agent, session):
+def save_session(session):
     session["turns"] = session["turns"][-KEEP_TURNS:]
-    write_private(session_file(agent), session)
+    write_private(session_file(), session)
 
 
-# ── speaking ──────────────────────────────────────────────────────────────
-def find_piper_voice(cfg):
-    wanted = cfg.get("piper_voice")
-    if isinstance(wanted, str) and os.path.isfile(os.path.expanduser(wanted)):
-        return os.path.expanduser(wanted)
-    found = sorted(glob.glob(os.path.join(voices_dir(), "*.onnx")))
-    if not found:
-        found = sorted(glob.glob("/usr/share/piper-voices/**/*.onnx", recursive=True))
-        english = [f for f in found if "/en" in f]
-        found = english or found
-    return found[0] if found else ""
-
-
-def find_player():
-    for name in ("pw-play", "paplay", "aplay"):
-        if shutil.which(name):
-            return name
-    return ""
-
-
-def voice_engine(cfg=None):
-    """(name, detail) of the way text gets spoken, or ("", "")."""
-    cfg = config() if cfg is None else cfg
-    custom = cfg.get("tts_command")
-    if isinstance(custom, str) and custom.strip():
-        return "custom", custom
-    piper = shutil.which("piper") or shutil.which("piper-tts")
-    if piper and find_player():
-        voice = find_piper_voice(cfg)
-        if voice:
-            return "piper", voice
-    for name in ("espeak-ng", "spd-say"):
-        if shutil.which(name):
-            return name, name
-    return "", ""
-
-
-def speakable(text):
-    """The text as it should be said: no markdown marks, links or code."""
-    text = re.sub(r"```.*?(```|$)", " ", text, flags=re.S)
-    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"^\s{0,3}(#{1,6}|[-*+]|\d+[.)])\s+", "", text, flags=re.M)
-    text = re.sub(r"[*_`~#|>]+", "", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-SENTENCE_END = re.compile(r"[.!?…:;]+[\"')\]]*\s+|\n+")
-
-
-def split_ready(buffer):
-    """(text ready to speak, the rest): everything up to the last sentence
-    end, so speech runs a sentence or more behind the stream, never mid-word."""
-    last = None
-    for match in SENTENCE_END.finditer(buffer):
-        last = match
-    if not last:
-        return "", buffer
-    return buffer[:last.end()], buffer[last.end():]
-
-
-class Speaker:
-    """Reads text aloud in the background, a few sentences at a time."""
-
-    def __init__(self, cfg, announce=True):
-        self.engine, self.detail = voice_engine(cfg)
-        self.announce = announce
-        self.queue = queue.Queue()
-        self.buffer = ""
-        self.child = None
-        self.stopped = False
-        self.spoke = False
-        self.hush_file = os.path.join(runtime_dir(), "hush")
-        self.piper = shutil.which("piper") or shutil.which("piper-tts") or ""
-        self.player = find_player()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    @property
-    def available(self):
-        return bool(self.engine)
-
-    def feed(self, text):
-        self.buffer += text
-        ready, self.buffer = split_ready(self.buffer)
-        if ready.strip():
-            self.queue.put(ready)
-
-    def finish(self):
-        """Says what is left and waits until it has been said."""
-        if self.buffer.strip():
-            self.queue.put(self.buffer)
-        self.buffer = ""
-        self.queue.put(None)
-        while self.thread.is_alive():
-            self.thread.join(0.2)
-
-    def stop(self):
-        self.stopped = True
-        child = self.child
-        if child and child.poll() is None:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-            except OSError:
-                pass
-
-    def _hushed(self):
-        if self.stopped:
-            return True
-        if os.path.exists(self.hush_file):
-            self.stop()
-            return True
-        return False
-
-    def _run(self):
-        while True:
-            item = self.queue.get()
-            if item is None:
-                break
-            # Whatever else has piled up goes out in the same breath.
-            done = False
-            while True:
-                try:
-                    more = self.queue.get_nowait()
-                except queue.Empty:
-                    break
-                if more is None:
-                    done = True
-                    break
-                item += more
-            text = speakable(item)
-            if text and not self._hushed():
-                if not self.spoke and self.announce:
-                    emit("speak", on=True)
-                self.spoke = True
-                self._say(text)
-            if done:
-                break
-        if self.spoke and self.announce:
-            emit("speak", on=False)
-
-    def _wait(self, child, feed=None):
-        self.child = child
-        if feed is not None:
-            try:
-                child.stdin.write(feed.encode("utf-8"))
-                child.stdin.close()
-            except OSError:
-                pass
-        while child.poll() is None:
-            if self._hushed():
-                break
-            try:
-                child.wait(0.1)
-            except subprocess.TimeoutExpired:
-                pass
-        self.child = None
-        return child.returncode
-
-    def _spawn(self, argv, **extra):
-        return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True, **extra)
-
-    def _say(self, text):
-        try:
-            if self.engine == "custom":
-                self._wait(self._spawn(["sh", "-c", self.detail], stdin=subprocess.PIPE), text)
-            elif self.engine == "piper":
-                fd, wav = tempfile.mkstemp(prefix="say-", suffix=".wav", dir=runtime_dir())
-                os.close(fd)
-                try:
-                    code = self._wait(self._spawn([self.piper, "-m", self.detail, "-f", wav],
-                                                  stdin=subprocess.PIPE), text + "\n")
-                    if code == 0 and not self._hushed():
-                        self._wait(self._spawn([self.player, wav]))
-                finally:
-                    try:
-                        os.unlink(wav)
-                    except OSError:
-                        pass
-            elif self.engine == "espeak-ng":
-                self._wait(self._spawn(["espeak-ng", "-s", "165", "--stdin"], stdin=subprocess.PIPE), text)
-            elif self.engine == "spd-say":
-                self._wait(self._spawn(["spd-say", "-w", "-e"], stdin=subprocess.PIPE), text)
-        except OSError:
-            pass
-
-
-# ── Claude ────────────────────────────────────────────────────────────────
-def claude_way(cfg):
-    """How Claude gets asked here: "cli", "sdk" or ""."""
-    if shutil.which("claude"):
-        return "cli"
-    try:
-        import anthropic  # noqa: F401
-    except ImportError:
-        return ""
-    has_key = cfg.get("anthropic_key") or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-    profile = os.path.isdir(os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "anthropic"))
-    return "sdk" if has_key or profile else ""
-
-
-def ask_claude_cli(question, session, cfg, voice, on_text, children):
-    argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-            "--system-prompt", system_prompt(voice),
-            "--permission-mode", "dontAsk", "--allowedTools", "WebSearch,WebFetch"]
-    if cfg.get("claude_model"):
-        argv += ["--model", str(cfg["claude_model"])]
-    if session.get("claude_session"):
-        argv += ["--resume", session["claude_session"]]
-    # An empty folder of its own, so no project's settings or files come along.
-    cwd = os.path.join(runtime_dir(), "claude")
-    os.makedirs(cwd, mode=0o700, exist_ok=True)
-    child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, start_new_session=True)
-    children.append(child)
-    child.stdin.write(question.encode("utf-8"))
-    child.stdin.close()
-
-    said = []
-    failure = ""
-    for raw in child.stdout:
-        try:
-            event = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        if event.get("session_id"):
-            session["claude_session"] = event["session_id"]
-        kind = event.get("type")
-        if kind == "stream_event":
-            inner = event.get("event") or {}
-            delta = inner.get("delta") or {}
-            if delta.get("type") == "text_delta" and delta.get("text") and not event.get("parent_tool_use_id"):
-                said.append(delta["text"])
-                on_text(delta["text"])
-            elif inner.get("type") == "content_block_start" and said and not said[-1].endswith("\n"):
-                # A new block after a web lookup starts on its own line.
-                if (inner.get("content_block") or {}).get("type") == "text":
-                    said.append("\n\n")
-                    on_text("\n\n")
-        elif kind == "result":
-            if event.get("is_error"):
-                failure = str(event.get("result") or "Claude couldn't answer.")
-            elif not said and event.get("result"):
-                said.append(str(event["result"]))
-                on_text(said[-1])
-    code = child.wait()
-    if failure or (code != 0 and not said):
-        detail = failure
-        if not detail:
-            errors = child.stderr.read().decode("utf-8", "replace").strip().splitlines()
-            detail = errors[-1] if errors else "Claude Code stopped without an answer."
-        if session.get("claude_session") and re.search(r"session|conversation", detail, re.I):
-            # The remembered conversation is gone; the next question starts a new one.
-            session["claude_session"] = ""
-        raise AgentError(detail, setup=bool(re.search(r"log ?in|auth|credential|api key", detail, re.I)))
-    return "".join(said)
-
-
-def ask_claude_sdk(question, session, cfg, voice, on_text):
-    import anthropic
-
-    key = cfg.get("anthropic_key")
-    client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
-    model = str(cfg.get("claude_model") or CLAUDE_MODEL)
-    messages = [{"role": "user" if t["role"] == "user" else "assistant", "content": t["text"]}
-                for t in session["turns"]]
-    messages.append({"role": "user", "content": question})
-    base = dict(model=model, max_tokens=16000, system=system_prompt(voice), messages=messages,
-                output_config={"effort": "low"})
-
-    def run(open_stream):
-        said = []
-        with open_stream() as stream:
-            for text in stream.text_stream:
-                said.append(text)
-                on_text(text)
-            final = stream.get_final_message()
-        if final.stop_reason == "refusal" and not said:
-            raise AgentError("Claude declined to answer that.")
-        return "".join(said)
-
-    try:
-        try:
-            # A declined request is retried on a fallback model inside the same call.
-            return run(lambda: client.beta.messages.stream(
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **base))
-        except TypeError:
-            # An older SDK without the fallbacks parameter.
-            return run(lambda: client.messages.stream(**base))
-    except anthropic.AuthenticationError:
-        raise AgentError("Claude didn't accept the API key.", setup=True)
-    except anthropic.RateLimitError:
-        raise AgentError("Claude is rate limited right now. Try again in a moment.")
-    except anthropic.APIStatusError as error:
-        raise AgentError("Claude answered with an error (%s): %s" % (error.status_code, error.message))
-    except anthropic.APIConnectionError:
-        raise AgentError("Couldn't reach Claude. Check your connection.")
+def add_turn(session, question, answer):
+    question, answer = question.strip(), answer.strip()
+    if not question and not answer:
+        return
+    if question:
+        session["turns"].append({"role": "user", "text": question})
+    if answer:
+        session["turns"].append({"role": "agent", "text": answer})
+    save_session(session)
 
 
 # ── Gemini ────────────────────────────────────────────────────────────────
@@ -499,225 +225,706 @@ def ask_gemini(question, session, cfg, voice, on_text):
     return "".join(said)
 
 
+
+
+# ── a small WebSocket client (Gemini Live speaks WebSocket) ───────────────
+class Closed(Exception):
+    def __init__(self, code=1006, reason=""):
+        super().__init__(reason or "connection closed")
+        self.code = code
+        self.reason = reason
+
+
+def open_socket(host, port, timeout):
+    """A TCP connection to host:port, through $HTTPS_PROXY when one is set."""
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if proxy and host not in ("localhost", "127.0.0.1") and not any(
+            n.strip() and host.endswith(n.strip().lstrip("*")) for n in no_proxy.split(",")):
+        parts = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        sock = socket.create_connection((parts.hostname, parts.port or 8080), timeout)
+        request = "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n" % (host, port, host, port)
+        if parts.username:
+            auth = "%s:%s" % (urllib.parse.unquote(parts.username), urllib.parse.unquote(parts.password or ""))
+            request += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(auth.encode()).decode()
+        sock.sendall((request + "\r\n").encode())
+        reply = b""
+        while b"\r\n\r\n" not in reply:
+            more = sock.recv(4096)
+            if not more:
+                break
+            reply += more
+        if not re.match(rb"HTTP/\d\.\d 200", reply):
+            sock.close()
+            raise OSError("the proxy refused the connection")
+        return sock
+    return socket.create_connection((host, port), timeout)
+
+
+class WebSocket:
+    def __init__(self, url, timeout=15):
+        parts = urllib.parse.urlsplit(url)
+        secure = parts.scheme == "wss"
+        host = parts.hostname
+        port = parts.port or (443 if secure else 80)
+        sock = open_socket(host, port, timeout)
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        self.sock = sock
+        self.send_lock = threading.Lock()
+        self.buffer = b""
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        sock.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: omabar\r\n\r\n"
+                      % (path, host if port in (80, 443) else "%s:%d" % (host, port), key)).encode())
+        while b"\r\n\r\n" not in self.buffer:
+            more = sock.recv(4096)
+            if not more:
+                raise Closed(1006, "the server closed the connection")
+            self.buffer += more
+        head, self.buffer = self.buffer.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        status = lines[0].split(" ", 2)
+        if len(status) < 2 or status[1] != "101":
+            code = int(status[1]) if len(status) > 1 and status[1].isdigit() else 0
+            raise Closed(code, "HTTP %s" % (status[1] if len(status) > 1 else "?"))
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if headers.get("sec-websocket-accept") != expected:
+            raise Closed(1002, "bad WebSocket handshake")
+        sock.settimeout(None)
+
+    def _read(self, size):
+        while len(self.buffer) < size:
+            more = self.sock.recv(65536)
+            if not more:
+                raise Closed(1006, "the connection dropped")
+            self.buffer += more
+        out, self.buffer = self.buffer[:size], self.buffer[size:]
+        return out
+
+    def _frame(self, opcode, payload):
+        head = bytes([0x80 | opcode])
+        size = len(payload)
+        if size < 126:
+            head += bytes([0x80 | size])
+        elif size < 65536:
+            head += bytes([0x80 | 126]) + struct.pack("!H", size)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack("!Q", size)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload)) if size < 512 else _mask(payload, mask)
+        with self.send_lock:
+            self.sock.sendall(head + mask + masked)
+
+    def send(self, obj):
+        self._frame(0x1, json.dumps(obj).encode("utf-8"))
+
+    def recv(self):
+        """The next whole message, as text (str) or bytes."""
+        message, kind = b"", None
+        while True:
+            first, second = self._read(2)
+            opcode = first & 0x0F
+            size = second & 0x7F
+            if size == 126:
+                size = struct.unpack("!H", self._read(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", self._read(8))[0]
+            mask = self._read(4) if second & 0x80 else None
+            payload = self._read(size)
+            if mask:
+                payload = _mask(payload, mask)
+            if opcode == 0x8:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1005
+                raise Closed(code, payload[2:].decode("utf-8", "replace"))
+            if opcode == 0x9:
+                try:
+                    self._frame(0xA, payload)
+                except OSError:
+                    pass
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                kind = opcode
+            message += payload
+            if first & 0x80:
+                return message.decode("utf-8", "replace") if kind == 0x1 else message
+
+    def close(self):
+        try:
+            self._frame(0x8, struct.pack("!H", 1000))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _mask(payload, mask):
+    whole = (mask * (len(payload) // 4 + 1))[:len(payload)]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(whole, "big")).to_bytes(len(payload), "big")
+
+
+# ── microphone and speaker ────────────────────────────────────────────────
+def command_from(cfg, name):
+    value = cfg.get(name)
+    if isinstance(value, list) and value:
+        return [str(v) for v in value]
+    if isinstance(value, str) and value.strip():
+        return ["sh", "-c", value]
+    return None
+
+
+def mic_command(cfg):
+    custom = command_from(cfg, "mic_command")
+    if custom:
+        return custom
+    rate = str(MIC_RATE)
+    if shutil.which("parecord"):
+        return ["parecord", "--raw", "--format=s16le", "--rate=" + rate, "--channels=1", "--latency-msec=40"]
+    if shutil.which("pw-record"):
+        return ["pw-record", "--rate", rate, "--channels", "1", "--format", "s16", "-"]
+    if shutil.which("arecord"):
+        return ["arecord", "-q", "-f", "S16_LE", "-r", rate, "-c", "1", "-t", "raw"]
+    return None
+
+
+def speaker_command(cfg):
+    custom = command_from(cfg, "speaker_command")
+    if custom:
+        return custom
+    rate = str(SPEAKER_RATE)
+    for name in ("pacat", "paplay"):
+        if shutil.which(name):
+            return [name, "--playback", "--raw", "--format=s16le", "--rate=" + rate, "--channels=1"]
+    if shutil.which("pw-play"):
+        return ["pw-play", "--rate", rate, "--channels", "1", "--format", "s16", "-"]
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-f", "S16_LE", "-r", rate, "-c", "1", "-t", "raw"]
+    return None
+
+
+def level(pcm):
+    """A 0..1 loudness for the microphone meter."""
+    count = len(pcm) // 2
+    if not count:
+        return 0.0
+    samples = struct.unpack("<%dh" % count, pcm[:count * 2])
+    step = max(1, count // 200)
+    picked = samples[::step]
+    rms = math.sqrt(sum(s * s for s in picked) / len(picked))
+    return round(min(1.0, rms / 6000.0), 2)
+
+
+class Speaker:
+    """Plays Gemini's 24 kHz voice. Writes happen on a thread of their own so
+    an interruption is never stuck behind a full audio pipe."""
+
+    TAIL = 0.25   # the player's own buffer, roughly
+
+    def __init__(self, argv):
+        self.argv = argv
+        self.child = None
+        self.queue = queue.Queue()
+        self.until = 0.0
+        self.lock = threading.Lock()
+        self.generation = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def play(self, pcm):
+        with self.lock:
+            now = time.monotonic()
+            self.until = max(self.until, now + self.TAIL) + len(pcm) / float(SPEAKER_RATE * 2)
+            self.queue.put((self.generation, pcm))
+
+    @property
+    def playing(self):
+        return time.monotonic() < self.until
+
+    def flush(self):
+        with self.lock:
+            self.generation += 1
+            self.until = 0.0
+            child, self.child = self.child, None
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+        if child:
+            _kill(child)
+
+    def close(self):
+        self.flush()
+        self.queue.put(None)
+
+    def _run(self):
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            generation, pcm = item
+            with self.lock:
+                if generation != self.generation:
+                    continue
+                child = self.child
+                if child is None or child.poll() is not None:
+                    try:
+                        child = self.child = subprocess.Popen(
+                            self.argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+                    except OSError:
+                        continue
+            try:
+                child.stdin.write(pcm)
+                child.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+
+def _kill(child):
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        child.wait(1)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+# ── Gemini Live ───────────────────────────────────────────────────────────
+def live_url(key):
+    base = os.environ.get("OMABAR_LIVE_URL") or LIVE_URL
+    return base + ("&" if "?" in base else "?") + "key=" + urllib.parse.quote(key, safe="")
+
+
+def live_setup(cfg, turns, handle="", search=True):
+    model = str(cfg.get("live_model") or LIVE_MODEL)
+    setup = {
+        "model": model if model.startswith("models/") else "models/" + model,
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": str(cfg.get("live_voice") or LIVE_VOICE)}}},
+        },
+        "systemInstruction": {"parts": [{"text": system_prompt(True, turns)}]},
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "contextWindowCompression": {"slidingWindow": {}},
+        "sessionResumption": {"handle": handle} if handle else {},
+    }
+    if search:
+        setup["tools"] = [{"googleSearch": {}}]
+    return {"setup": setup}
+
+
+def explain_close(error):
+    """(what to tell the user, whether setup would fix it)."""
+    reason = error.reason or ""
+    if re.search(r"api.?key|permission|unauthori[sz]ed|credential", reason, re.I) or error.code in (401, 403):
+        return "Gemini didn't accept the API key.", True
+    if error.code == 404 or re.search(r"not found|not supported", reason, re.I):
+        return "Gemini Live couldn't open the voice model (%s). %s" % (
+            reason or "not found", "Set live_model in ~/.config/omabar/agent.json to one your key can use."), False
+    if re.search(r"quota|rate|exhausted", reason, re.I) or error.code == 429:
+        return "Gemini is rate limited right now. Try again in a moment.", False
+    return "Gemini Live stopped: %s" % (reason or "the connection dropped (%s)" % error.code), False
+
+
+def check_live(cfg, timeout=15):
+    """None when a Live connection opens with this key, else what went wrong."""
+    key = gemini_key(cfg)
+    if not key:
+        return "No Gemini API key yet."
+    try:
+        ws = WebSocket(live_url(key), timeout)
+        ws.sock.settimeout(timeout)
+        try:
+            ws.send(live_setup(cfg, []))
+            while True:
+                message = ws.recv()
+                data = json.loads(message) if message else {}
+                if isinstance(data, dict) and "setupComplete" in data:
+                    return None
+        finally:
+            ws.close()
+    except Closed as error:
+        return explain_close(error)[0]
+    except (OSError, ValueError) as error:
+        return "Couldn't reach Gemini: %s" % error
+
+
+class LiveChat:
+    def __init__(self, cfg, first_text=""):
+        self.cfg = cfg
+        self.key = gemini_key(cfg)
+        self.session = load_session()
+        self.pending = [first_text] if first_text.strip() else []
+        self.barge_in = cfg.get("barge_in") is True
+        try:
+            self.idle = max(15.0, float(cfg.get("idle_seconds") or IDLE_SECONDS))
+        except (TypeError, ValueError):
+            self.idle = float(IDLE_SECONDS)
+        self.mic_argv = mic_command(cfg)
+        self.speaker = Speaker(speaker_command(cfg) or ["true"])
+        self.ws = None
+        self.ready = False
+        self.ending = threading.Event()
+        self.reason = ""
+        self.handle = ""
+        self.search = True
+        self.awaiting = False       # a question is out and no answer has finished
+        self.hushed = False         # the rest of this answer goes unplayed
+        self.last = time.monotonic()
+        self.heard = []
+        self.answer = []
+        self.state = ""
+        self.mic = None
+        self.lock = threading.Lock()
+
+    # The words of a finished exchange go into the conversation file, so a
+    # typed follow-up (or the next voice chat) knows what was said.
+    def _remember(self):
+        with self.lock:
+            heard, answer = "".join(self.heard), "".join(self.answer)
+            self.heard, self.answer = [], []
+        add_turn(self.session, heard, answer)
+
+    def _set_state(self, state):
+        if state != self.state:
+            self.state = state
+            emit("live", state=state)
+
+    def send(self, obj):
+        ws = self.ws
+        if ws is None or not self.ready:
+            return False
+        try:
+            ws.send(obj)
+            return True
+        except OSError:
+            return False
+
+    def say(self, text):
+        text = text.strip()
+        if not text:
+            return
+        self.last = time.monotonic()
+        if self.speaker.playing:
+            self.speaker.flush()
+        if self.heard or self.answer:
+            self._remember()
+        with self.lock:
+            self.heard = [text]
+        self.awaiting = True
+        if not self.send({"realtimeInput": {"text": text}}):
+            self.pending.append(text)
+
+    def hush(self):
+        self.hushed = True
+        self.speaker.flush()
+        self.last = time.monotonic()
+
+    def end(self, reason=""):
+        if not self.reason:
+            self.reason = reason
+        self.ending.set()
+        ws = self.ws
+        if ws:
+            ws.close()
+
+    # ── threads ──
+    def _commands(self):
+        for raw in sys.stdin:
+            try:
+                command = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(command, dict):
+                continue
+            if command.get("end"):
+                break
+            if command.get("hush"):
+                self.hush()
+            if isinstance(command.get("text"), str):
+                self.say(command["text"])
+        self.end("closed")
+
+    def _listen(self):
+        try:
+            self.mic = subprocess.Popen(self.mic_argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+        except OSError as error:
+            emit("error", text="Couldn't open the microphone: %s" % error)
+            return
+        streaming = False
+        meter = 0
+        while not self.ending.is_set():
+            pcm = self.mic.stdout.read(CHUNK)
+            if not pcm:
+                if not self.ending.is_set():
+                    emit("error", text="The microphone stopped. Check it in Omarchy's sound settings.")
+                return
+            # On laptop speakers the mic would hear Gemini and cut it off, so
+            # it is muted while Gemini talks unless barge_in is on.
+            if self.speaker.playing and not self.barge_in:
+                if streaming:
+                    streaming = not self.send({"realtimeInput": {"audioStreamEnd": True}})
+                continue
+            if self.send({"realtimeInput": {"audio": {"data": base64.b64encode(pcm).decode(), "mimeType": "audio/pcm;rate=%d" % MIC_RATE}}}):
+                streaming = True
+            meter += 1
+            if meter % 2 == 0 and self.state == "listening":
+                emit("level", v=level(pcm))
+
+    def _watch(self):
+        while not self.ending.wait(0.1):
+            if not self.ready:
+                self._set_state("connecting")
+            elif self.speaker.playing:
+                self._set_state("speaking")
+                self.last = time.monotonic()
+            elif self.awaiting:
+                self._set_state("thinking")
+            else:
+                self._set_state("listening")
+                if time.monotonic() - self.last > self.idle:
+                    self.end("idle")
+
+    def _on_message(self, data):
+        if "setupComplete" in data:
+            self.ready = True
+            self.last = time.monotonic()
+            while self.pending:
+                text = self.pending.pop(0)
+                with self.lock:
+                    self.heard = [text]
+                self.awaiting = True
+                self.send({"realtimeInput": {"text": text}})
+            return
+        update = data.get("sessionResumptionUpdate")
+        if isinstance(update, dict) and update.get("resumable") and update.get("newHandle"):
+            self.handle = str(update["newHandle"])
+        if "goAway" in data:
+            # The connection is about to be recycled; carry on in a new one.
+            raise Closed(1012, "goAway")
+        content = data.get("serverContent")
+        if not isinstance(content, dict):
+            return
+        heard = (content.get("inputTranscription") or {}).get("text")
+        if heard:
+            self.last = time.monotonic()
+            self.awaiting = True
+            if self.answer and not self.heard:
+                # Talking again after an answer starts a new exchange.
+                self._remember()
+            with self.lock:
+                self.heard.append(heard)
+            emit("heard", text=heard)
+        if content.get("interrupted"):
+            self.speaker.flush()
+            self.hushed = False
+            emit("interrupted")
+        for part in (content.get("modelTurn") or {}).get("parts") or []:
+            inline = part.get("inlineData") or {}
+            if inline.get("data") and str(inline.get("mimeType", "audio/pcm")).startswith("audio/") and not self.hushed:
+                try:
+                    self.speaker.play(base64.b64decode(inline["data"]))
+                except ValueError:
+                    pass
+        said = (content.get("outputTranscription") or {}).get("text")
+        if said:
+            self.last = time.monotonic()
+            with self.lock:
+                self.answer.append(said)
+            emit("delta", text=said)
+        if content.get("turnComplete"):
+            self.awaiting = False
+            self.hushed = False
+            self.last = time.monotonic()
+            self._remember()
+            emit("turn")
+
+    def _connect(self):
+        ws = WebSocket(live_url(self.key))
+        self.ws = ws
+        ws.send(live_setup(self.cfg, self.session["turns"], self.handle, self.search))
+        return ws
+
+    def run(self):
+        if not self.key:
+            emit("error", text="Gemini needs an API key.", setup=True)
+            return 2
+        if not self.mic_argv:
+            emit("error", text="No microphone recorder found. Install pipewire-pulse or alsa-utils.")
+            return 2
+        self._set_state("connecting")
+        threading.Thread(target=self._commands, daemon=True).start()
+        threading.Thread(target=self._watch, daemon=True).start()
+        threading.Thread(target=self._listen, daemon=True).start()
+        failures = 0
+        code = 0
+        while not self.ending.is_set():
+            try:
+                ws = self._connect()
+                while not self.ending.is_set():
+                    message = ws.recv()
+                    try:
+                        data = json.loads(message)
+                    except ValueError:
+                        continue
+                    if isinstance(data, dict):
+                        self._on_message(data)
+                        if self.ready:
+                            failures = 0
+            except Closed as error:
+                if self.ending.is_set():
+                    break
+                was_ready, self.ready, self.ws = self.ready, False, None
+                if error.reason == "goAway" or (was_ready and error.code in (1000, 1001, 1006, 1011, 1012)):
+                    # A recycled or dropped connection: pick up where it was.
+                    failures += 1
+                    if failures <= 3:
+                        time.sleep(0.3 * failures)
+                        continue
+                if not was_ready and self.search and re.search(r"tool|search", error.reason, re.I):
+                    # A model without Google Search: go on without it.
+                    self.search = False
+                    continue
+                text, setup = explain_close(error)
+                emit("error", text=text, setup=setup)
+                code = 2
+                break
+            except OSError:
+                if self.ending.is_set():
+                    break
+                self.ready, self.ws = False, None
+                failures += 1
+                if failures <= 2 and self.handle:
+                    time.sleep(1)
+                    continue
+                emit("error", text="Couldn't reach Gemini. Check your connection.")
+                code = 2
+                break
+        self.ending.set()
+        if self.ws:
+            self.ws.close()
+        if self.mic:
+            _kill(self.mic)
+        self.speaker.close()
+        self._remember()
+        emit("live", state="ended", reason=self.reason or ("error" if code else ""))
+        return code
+
+
 # ── commands ──────────────────────────────────────────────────────────────
 def status():
     cfg = config()
-    way = claude_way(cfg)
-    engine, _ = voice_engine(cfg)
+    mic, speaker = mic_command(cfg), speaker_command(cfg)
     return {
-        "agents": {
-            "claude": {"ready": bool(way), "via": way},
-            "gemini": {"ready": bool(gemini_key(cfg)), "via": "key" if gemini_key(cfg) else ""},
-        },
-        "voice": engine,
-        "dictation": bool(shutil.which("omarchy-dictation")),
+        "agents": {"gemini": {"ready": bool(gemini_key(cfg)), "via": "key" if gemini_key(cfg) else ""}},
+        "voice": "live" if mic and speaker else "",
+        "mic": mic[0] if mic else "",
+        "speaker": speaker[0] if speaker else "",
+        "live_model": str(cfg.get("live_model") or LIVE_MODEL),
+        "barge_in": cfg.get("barge_in") is True,
     }
 
 
-def cmd_ask(args):
-    agent = "gemini"
-    voice = False
-    question = ""
-    while args:
-        arg = args.pop(0)
-        if arg == "--agent" and args:
-            agent = args.pop(0).lower()
-        elif arg == "--voice":
-            voice = True
-        elif arg == "--":
-            question = " ".join(args)
-            break
-        else:
-            question = " ".join([arg] + args)
-            break
-    question = question.strip()
-    if agent not in AGENTS:
-        agent = "gemini"
-    if not question:
-        print("Usage: omabar-ask ask [--agent claude|gemini] [--voice] -- <question>", file=sys.stderr)
-        return 1
+def split_text(args):
+    if "--" in args:
+        return " ".join(args[args.index("--") + 1:]).strip()
+    return " ".join(a for a in args if not a.startswith("--")).strip()
 
+
+def cmd_live(args):
+    chat = LiveChat(config(), split_text(args))
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: chat.end("closed"))
+    return chat.run()
+
+
+def cmd_ask(args):
+    question = split_text(args)
+    if not question:
+        print("Usage: omabar-ask ask -- <question>", file=sys.stderr)
+        return 1
     cfg = config()
-    session = load_session(agent)
-    try:
-        os.unlink(os.path.join(runtime_dir(), "hush"))
-    except OSError:
-        pass
-    speaker = Speaker(cfg) if voice else None
-    children = []
+    session = load_session()
     said = []
 
     def on_text(text):
         said.append(text)
         emit("delta", text=text)
-        if speaker:
-            speaker.feed(text)
-
-    def remember():
-        if not said:
-            return
-        session["turns"].append({"role": "user", "text": question})
-        session["turns"].append({"role": "agent", "text": "".join(said)})
-        save_session(agent, session)
 
     def stopped(*_):
         # Stopped from the box: keep what was said so a follow-up makes sense.
-        if speaker:
-            speaker.stop()
-        for child in children:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-            except OSError:
-                pass
         try:
-            remember()
+            add_turn(session, question, "".join(said)) if said else None
         finally:
             os._exit(0)
 
-    signal.signal(signal.SIGTERM, stopped)
-    signal.signal(signal.SIGINT, stopped)
-    signal.signal(signal.SIGHUP, stopped)
-
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stopped)
     try:
-        if agent == "gemini":
-            ask_gemini(question, session, cfg, voice, on_text)
-        else:
-            way = claude_way(cfg)
-            if way == "cli":
-                ask_claude_cli(question, session, cfg, voice, on_text, children)
-            elif way == "sdk":
-                ask_claude_sdk(question, session, cfg, voice, on_text)
-            else:
-                raise AgentError("Claude isn't set up yet.", setup=True)
+        ask_gemini(question, session, cfg, False, on_text)
     except AgentError as error:
-        if speaker:
-            speaker.stop()
-        remember()
-        save_session(agent, session)
+        if said:
+            add_turn(session, question, "".join(said))
         emit("error", text=str(error), setup=error.setup)
         return 2
-    remember()
-    emit("done", voice=bool(speaker and speaker.available))
-    if speaker:
-        speaker.finish()
+    add_turn(session, question, "".join(said))
+    emit("done")
     return 0
 
 
 def cmd_reset():
-    for agent in AGENTS:
+    for name in ("gemini.json", "claude.json"):
         try:
-            os.unlink(session_file(agent))
+            os.unlink(os.path.join(runtime_dir(), name))
         except OSError:
             pass
     return 0
 
 
-def cmd_hush():
-    with open(os.path.join(runtime_dir(), "hush"), "w"):
-        pass
-    return 0
-
-
-def cmd_speak(args):
-    text = " ".join(args).strip() or sys.stdin.read()
-    speaker = Speaker(config(), announce=False)
-    if not speaker.available:
-        print("No voice is installed. Run: omabar-ask setup", file=sys.stderr)
-        return 1
-    signal.signal(signal.SIGTERM, lambda *_: (speaker.stop(), os._exit(0)))
-    speaker.feed(text)
-    speaker.finish()
-    return 0
-
-
-def yes(prompt):
-    try:
-        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
-    except EOFError:
-        return False
-
-
-def download(url, target):
-    request = urllib.request.Request(url, headers={"User-Agent": "omabar"})
-    with urllib.request.urlopen(request, timeout=60) as response, open(target + ".part", "wb") as out:
-        shutil.copyfileobj(response, out)
-    os.replace(target + ".part", target)
-
-
 def cmd_setup():
     cfg = config()
-    print("Omabar agent setup\n")
-
-    print("Claude")
-    way = claude_way(cfg)
-    if way == "cli":
-        print("  Ready. It uses Claude Code (the `claude` command) with your Claude sign-in.")
-        print("  If answers fail with a sign-in error, run `claude` once in a terminal and log in.")
-    elif way == "sdk":
-        print("  Ready. It uses the Anthropic API.")
-    else:
-        print("  Not set up. The easy way: install Claude Code and sign in with your Claude account,")
-        print("    omarchy default agent claude      (then run `claude` once and log in)")
-        print("  Or use an API key: install python-anthropic, then paste a key from")
-        print("    https://platform.claude.com below.")
-        try:
-            import anthropic  # noqa: F401
-            key = getpass.getpass("  Anthropic API key (Enter to skip): ").strip()
-            if key:
-                cfg["anthropic_key"] = key
-                write_private(config_file(), cfg)
-                print("  Saved.")
-        except ImportError:
-            pass
-
-    print("\nGemini")
+    print("Omabar agent setup (Gemini)\n")
     if gemini_key(cfg):
-        print("  Ready.")
+        print("A Gemini key is saved.")
     else:
-        print("  Needs a free API key from https://aistudio.google.com/apikey")
+        print("Gemini needs a free API key. Make one at https://aistudio.google.com/apikey")
     try:
-        key = getpass.getpass("  Gemini API key (Enter to %s): " % ("keep the current one" if gemini_key(cfg) else "skip")).strip()
+        key = getpass.getpass("Gemini API key (Enter to %s): " % ("keep the current one" if gemini_key(cfg) else "skip")).strip()
     except EOFError:
         key = ""
     if key:
         cfg["gemini_key"] = key
         write_private(config_file(), cfg)
-        print("  Saved.")
+        print("Saved.")
 
-    print("\nVoice")
-    piper = shutil.which("piper") or shutil.which("piper-tts")
-    if not piper:
-        print("  Piper gives a natural voice that runs on this machine.")
-        if shutil.which("omarchy-pkg-aur-add") and yes("  Install Piper now (piper-tts, from the AUR)?"):
-            subprocess.call(["omarchy-pkg-aur-add", "piper-tts"])
-            piper = shutil.which("piper") or shutil.which("piper-tts")
-        elif not shutil.which("omarchy-pkg-aur-add"):
-            print("  Install the `piper-tts` package to use it.")
-    if piper and not find_piper_voice(cfg):
-        if yes("  Download the %s voice (about 60 MB)?" % VOICE_NAME):
-            os.makedirs(voices_dir(), exist_ok=True)
-            try:
-                for suffix in (".onnx.json", ".onnx"):
-                    print("  Downloading %s%s ..." % (VOICE_NAME, suffix))
-                    download(VOICE_URL + suffix, os.path.join(voices_dir(), VOICE_NAME + suffix))
-            except (OSError, urllib.error.URLError) as error:
-                print("  Couldn't download the voice: %s" % error)
-    engine, _ = voice_engine(cfg)
-    if engine:
-        print("  Speaking with: %s" % engine)
-        speaker = Speaker(cfg, announce=False)
-        speaker.feed("Voice chat is ready. Ask me anything from the bar.")
-        speaker.finish()
-    else:
-        print("  No voice yet. Answers will show as text until Piper or espeak-ng is installed.")
+    if gemini_key(cfg):
+        print("\nChecking Gemini Live ...")
+        problem = check_live(cfg)
+        print("  " + (problem or "Connected. Voice chat is ready."))
 
-    print("\nTalking back")
-    if shutil.which("omarchy-dictation"):
-        print("  The microphone button uses Omarchy dictation. If it does nothing, pick a")
-        print("  backend in Setup > Defaults > Dictation.")
-    else:
-        print("  Omarchy dictation wasn't found, so the microphone button is hidden.")
-    print("\nDone. Open the sparkle on the bar and ask something.")
+    mic, speaker = mic_command(cfg), speaker_command(cfg)
+    print("\nMicrophone: %s" % (mic[0] if mic else "none found (install pipewire-pulse or alsa-utils)"))
+    print("Speaker:    %s" % (speaker[0] if speaker else "none found (install pipewire-pulse or alsa-utils)"))
+    print("\nOn laptop speakers the microphone pauses while Gemini talks, so it doesn't")
+    print("hear itself. With headphones you can talk over it: set \"barge_in\": true in")
+    print(config_file())
+    print("\nDone. Open the sparkle on the bar, press the microphone and start talking.")
     return 0
 
 
@@ -726,20 +933,20 @@ def main(argv):
         print(__doc__.strip())
         return 0 if argv else 1
     action, rest = argv[0], argv[1:]
+    if action == "live":
+        return cmd_live(rest)
     if action == "ask":
         return cmd_ask(rest)
     if action == "reset":
         return cmd_reset()
-    if action == "hush":
-        return cmd_hush()
     if action == "status":
         print(json.dumps(status()))
         return 0
-    if action == "speak":
-        return cmd_speak(rest)
     if action == "setup":
         return cmd_setup()
-    print("Usage: omabar-ask <ask|reset|hush|status|speak|setup> ...", file=sys.stderr)
+    if action in ("hush", "speak"):
+        return 0   # from the old voice chain; nothing to do now
+    print("Usage: omabar-ask <live|ask|reset|status|setup> ...", file=sys.stderr)
     return 1
 
 

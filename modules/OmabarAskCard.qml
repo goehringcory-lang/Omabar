@@ -1,10 +1,10 @@
-// The Agent box's drop-down, a whole chat in one glass card: agent chips, a
-// voice chat switch and a new-chat button; the conversation, with the answer
-// streaming in; then a text box ready for typing or dictation, a microphone
-// button to answer by voice, and send (or stop while an answer is coming).
-// Enter sends, Shift+Enter starts a new line, Ctrl+Tab switches agent,
-// Ctrl+N starts a new chat, Up/Down recalls recent prompts, Escape stops the
-// answer or the voice, and closes the box when all is quiet.
+// The Agent box's drop-down, a whole chat with Gemini in one glass card: a
+// voice chat switch and a new-chat button; the conversation, with both sides
+// of a voice chat written out as you talk; then a text box, a microphone
+// button that starts or ends a voice chat (Gemini Live), and send (or stop
+// while Gemini is answering). Enter sends, Shift+Enter starts a new line,
+// Ctrl+N starts a new chat, Up/Down recalls recent prompts, Escape cuts an
+// answer short, then ends the voice chat, then closes the box.
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
@@ -17,22 +17,21 @@ FocusScope {
   property color ink: Commons.Color.popups.text
   property color accent: Commons.Color.accent
   property string fontName: "monospace"
-  property var agents: Model.AGENTS
-  property string agentId: Model.DEFAULT_AGENT
   property bool voice: true
   property var history: []
   property var messages: []
   property bool answering: false
   property bool speaking: false
-  property bool listening: false
-  property bool canListen: true
+  property bool live: false
+  property string liveState: ""
+  property real micLevel: 0
+  property bool bargeIn: false
   property bool agentReady: true
   property bool voiceReady: true
 
-  readonly property var current: Model.agent(card.agentId)
   readonly property bool hasText: Model.clean(field.text) !== ""
-  readonly property bool active: card.answering || card.speaking
-  readonly property bool canSend: card.hasText && !card.answering
+  readonly property bool active: card.answering || card.speaking || (card.live && card.liveState === "thinking")
+  readonly property bool canSend: card.hasText && !card.answering && card.agentReady
   property alias text: field.text
   // Ink that reads on the accent color, as on the Omarchy button's tile.
   readonly property bool lightAccent: (0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b) > 0.5
@@ -40,11 +39,10 @@ FocusScope {
 
   signal send(string text)
   signal stop()
-  signal pickAgent(string agentId)
   signal newChat()
   signal setup()
   signal toggleVoice()
-  signal listen(bool on)
+  signal listen()
   signal closeRequested()
 
   property int recall: -1
@@ -64,49 +62,9 @@ FocusScope {
     card.send(field.text)
   }
 
-  function cycleAgent() {
-    if (!card.agents || card.agents.length < 2) return
-    var idx = 0
-    for (var i = 0; i < card.agents.length; i++) {
-      if (card.agents[i].id === card.agentId) { idx = i; break }
-    }
-    var next = card.agents[(idx + 1) % card.agents.length]
-    card.pickAgent(next.id)
-    card.focusField()
-  }
-
-  // A reply by voice sends itself: once you stop the microphone, the words
-  // dictation types are sent as soon as they stop arriving.
-  property bool sendWhenSettled: false
-  onListeningChanged: {
-    if (card.listening) { card.sendWhenSettled = false; settle.stop(); giveUp.stop() }
-    else if (card.voice) { card.sendWhenSettled = true; giveUp.restart(); if (card.hasText) settle.restart() }
-  }
-  Timer {
-    id: settle
-    interval: 1200
-    onTriggered: {
-      if (!card.sendWhenSettled) return
-      card.sendWhenSettled = false
-      giveUp.stop()
-      card.submit()
-    }
-  }
-  // Nothing was heard: stop waiting, so later typing isn't sent by surprise.
-  Timer {
-    id: giveUp
-    interval: 12000
-    onTriggered: if (!settle.running) card.sendWhenSettled = false
-  }
-
-  readonly property string hint: {
-    if (card.listening) return "Listening… press the mic when you're done"
-    if (card.sendWhenSettled) return "Writing down what you said…"
-    if (card.answering) return card.current.full + " is answering… Esc to stop"
-    if (card.speaking) return "Speaking… Esc to stop"
-    if (card.voice && !card.voiceReady) return "No voice installed yet · answers show as text"
-    return (card.voice ? "Voice chat on" : "Voice chat off") + " · Enter to send"
-  }
+  readonly property string hint: Model.hint(card.live ? card.liveState : "", {
+    answering: card.answering, ready: card.agentReady, voice: card.voice, voiceReady: card.voiceReady, bargeIn: card.bargeIn
+  })
 
   // Built on the first open, after the panel has asked for focus.
   Component.onCompleted: Qt.callLater(card.focusField)
@@ -119,23 +77,57 @@ FocusScope {
     width: card.width
     spacing: Style.space(10)
 
-    // ── agent chips, voice chat switch, new chat ─────────────────────
+    // ── Gemini, voice chat switch, new chat ──────────────────────────
     Item {
       width: parent.width
       height: Style.space(26)
 
       Row {
-        id: chips
+        id: who
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.space(6)
-        Repeater {
-          model: card.agents
-          delegate: Pill {
-            required property var modelData
-            label: modelData.name
-            lit: modelData.id === card.agentId
-            onPicked: { card.pickAgent(modelData.id); card.focusField() }
+        spacing: Style.space(8)
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          text: "\u{F0674}  Gemini"
+          color: card.ink
+          font.family: card.fontName
+          font.pixelSize: Style.font.bodySmall
+          font.weight: Font.DemiBold
+        }
+        // A small "Live" tag with a breathing dot while a voice chat is on.
+        Rectangle {
+          anchors.verticalCenter: parent.verticalCenter
+          visible: card.live
+          height: Style.space(18)
+          width: liveText.implicitWidth + Style.space(22)
+          radius: height / 2
+          color: Qt.rgba(card.accent.r, card.accent.g, card.accent.b, 0.22)
+          Rectangle {
+            id: liveDot
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(7)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(6)
+            height: width
+            radius: width / 2
+            color: card.accent
+            SequentialAnimation on opacity {
+              running: card.live
+              loops: Animation.Infinite
+              NumberAnimation { to: 0.35; duration: 700; easing.type: Easing.InOutSine }
+              NumberAnimation { to: 1; duration: 700; easing.type: Easing.InOutSine }
+            }
+          }
+          Text {
+            id: liveText
+            anchors.left: liveDot.right
+            anchors.leftMargin: Style.space(5)
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Live"
+            color: card.ink
+            font.family: card.fontName
+            font.pixelSize: Style.font.bodySmall
           }
         }
       }
@@ -151,8 +143,9 @@ FocusScope {
           onPicked: { card.newChat(); card.focusField() }
         }
 
-        // Voice chat on/off: on, answers are read aloud and the mic sends
-        // what you say; off, a quiet text chat.
+        // Voice chat on/off: on, the mic starts a spoken conversation with
+        // Gemini Live and typed messages are answered aloud; off, a quiet
+        // text chat.
         Rectangle {
           id: voiceSwitch
           height: Style.space(26)
@@ -298,7 +291,7 @@ FocusScope {
           width: parent.width - setupPill.width - parent.spacing
           anchors.verticalCenter: parent.verticalCenter
           wrapMode: Text.Wrap
-          text: card.current.full + " needs a one-time setup before it can answer here."
+          text: "Gemini needs a free API key before it can answer here."
           color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.8)
           font.family: card.fontName
           font.pixelSize: Style.font.bodySmall
@@ -313,7 +306,7 @@ FocusScope {
       }
     }
 
-    // ── auto-focused prompt box (ready for typing or native dictation) ─
+    // ── auto-focused prompt box (ready for typing at once) ─────────────
     Rectangle {
       id: box
       width: parent.width
@@ -343,7 +336,7 @@ FocusScope {
           color: card.ink
           selectionColor: Qt.rgba(card.accent.r, card.accent.g, card.accent.b, 0.35)
           selectedTextColor: card.ink
-          placeholderText: card.messages.length > 0 ? "Reply to " + card.current.full + "…" : "Ask " + card.current.full + " anything…"
+          placeholderText: card.live ? "Just talk, or type to Gemini…" : card.messages.length > 0 ? "Reply to Gemini…" : "Ask Gemini anything…"
           placeholderTextColor: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, 0.45)
           font.family: card.fontName
           font.pixelSize: Style.font.body
@@ -352,13 +345,11 @@ FocusScope {
           topPadding: Style.space(12)
           bottomPadding: Style.space(12)
           background: null
-          // Words still arriving from dictation push the send back.
-          onTextChanged: if (card.sendWhenSettled && card.hasText) settle.restart()
 
           Keys.onPressed: function(event) {
             if (event.key === Qt.Key_Escape) {
-              if (card.listening) card.listen(false)
-              else if (card.active) card.stop()
+              if (card.active) card.stop()
+              else if (card.live) card.listen()
               else card.closeRequested()
               event.accepted = true
             } else if (event.key === Qt.Key_N && (event.modifiers & Qt.ControlModifier)) {
@@ -366,9 +357,6 @@ FocusScope {
               event.accepted = true
             } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !(event.modifiers & Qt.ShiftModifier)) {
               card.submit()
-              event.accepted = true
-            } else if ((event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) && (event.modifiers & Qt.ControlModifier)) {
-              card.cycleAgent()
               event.accepted = true
             } else if (event.key === Qt.Key_Up && (field.text === "" || card.recall >= 0) && card.history.length > 0) {
               card.recall = Math.min(card.recall + 1, card.history.length - 1)
@@ -395,10 +383,12 @@ FocusScope {
         id: micBtn
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        visible: card.canListen
-        glyph: "\u{F036C}"
-        lit: card.listening
-        onPicked: { card.listen(!card.listening); card.focusField() }
+        visible: card.voiceReady && card.agentReady
+        glyph: card.live ? "\u{F036C}" : "\u{F036D}"
+        lit: card.live
+        // Swells a little with your voice while Gemini is listening.
+        pulse: card.live && card.liveState === "listening" ? card.micLevel : 0
+        onPicked: { card.listen(); card.focusField() }
       }
 
       Text {
@@ -408,7 +398,7 @@ FocusScope {
         anchors.rightMargin: Style.space(10)
         anchors.verticalCenter: parent.verticalCenter
         elide: Text.ElideRight
-        color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, card.listening ? 0.9 : 0.5)
+        color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, card.live ? 0.9 : 0.5)
         font.family: card.fontName
         font.pixelSize: Style.font.bodySmall
         text: card.hint
@@ -418,7 +408,7 @@ FocusScope {
         id: sendBtn
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        // A stop square while an answer is coming or being read aloud.
+        // A stop square while Gemini is answering or talking.
         glyph: card.active ? "\u{F04DB}" : "\u{F048A}"
         lit: card.active || card.canSend
         enabled: card.active || card.canSend
@@ -458,15 +448,16 @@ FocusScope {
     id: button
     property string glyph: ""
     property bool lit: false
+    property real pulse: 0
     signal picked()
     width: Style.space(32)
     height: width
     radius: width / 2
     color: lit ? card.accent
       : Qt.rgba(card.ink.r, card.ink.g, card.ink.b, tap.pressed ? 0.20 : hover.hovered ? 0.14 : 0.07)
-    scale: tap.pressed ? 0.92 : 1
+    scale: tap.pressed ? 0.92 : 1 + 0.18 * pulse
     Behavior on color { ColorAnimation { duration: Style.duration(140) } }
-    Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+    Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
     Behavior on opacity { NumberAnimation { duration: Style.duration(140) } }
     Text {
       anchors.centerIn: parent

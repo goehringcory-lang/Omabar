@@ -1,24 +1,19 @@
 // Omabar Agent (bar module id: omabar-ask): a sparkle in the center of the
-// bar. Hover or click it and a glass box drops down with a text box that is
-// ready at once for typing or your machine's dictation.
+// bar. Hover or click it and a glass box drops down where you talk or type
+// with Gemini. Nothing opens in a browser.
 //
-// The whole chat stays in the box: Enter asks Claude or Gemini through
-// bin/omabar-ask, the answer streams in under your question, and follow-ups
-// continue the same conversation. Nothing opens in a browser.
+// Voice chat (the switch in the box, or right-click the sparkle) is Gemini
+// Live: press the microphone and just talk. Gemini hears you, answers out
+// loud in a natural voice, and both sides show up in the box as text. It
+// keeps listening for your next question until you press the mic again,
+// close the box, or go quiet for a while. Typing during a voice chat gets a
+// spoken answer too. With Voice chat off the box is a quiet typed chat.
 //
-// Voice chat (the switch in the box, or right-click the sparkle) reads every
-// answer aloud with a voice on this machine, and the microphone button takes
-// your reply through Omarchy dictation and sends it when you stop talking.
-// Switch it off and the box is a quiet text chat.
-//
-// First run: `omabar-ask setup` (the box offers it) picks up Claude Code's
-// sign-in or takes a Gemini key, and installs a voice.
+// First run: `omabar-ask setup` (the box offers it) takes a free Gemini key.
 //
 // Settings (inline on the shell.json entry):
-//   agents - which agents to offer, in order (default ["gemini", "claude"])
-//   agent  - agent to start on (default "gemini"); the chip you click last
-//            and the voice switch are remembered in ~/.config/omabar/ask.json
-//   voice  - voice chat on first run (default true)
+//   voice  - voice chat on first run (default true); the switch is then
+//            remembered in ~/.config/omabar/ask.json
 //   hover  - false opens the box on click only (default true)
 import QtQuick
 import Quickshell
@@ -40,30 +35,25 @@ Item {
     return v === undefined || v === null ? fallback : v
   }
 
-  readonly property var agents: Model.shown(setting("agents", ["gemini", "claude"]))
   readonly property bool hoverOpens: setting("hover", true) !== false
   readonly property string fontName: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
   readonly property string helper: String(Qt.resolvedUrl("../bin/omabar-ask")).replace(/^file:\/\//, "")
   readonly property string storeFile: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omabar/ask.json"
 
-  // The agent you chose, and the one in use (the first offered when yours
-  // isn't on the list).
-  property string chosenId: String(setting("agent", Model.DEFAULT_AGENT))
-  // True once you have clicked an agent's chip. Only then is the agent kept
-  // in ask.json, so a default saved by an older version never sticks.
-  property bool picked: false
-  readonly property string agentId: Model.pick(chosenId, agents)
   property bool voice: setting("voice", true) !== false
   property var history: []
 
   // What `omabar-ask status` says is set up; null until it has answered.
   property var status: null
-  // The conversation on screen, and what the agent is doing with it.
+  // The conversation on screen, and what Gemini is doing with it.
   property var messages: []
   property bool answering: false
-  property bool speaking: false
-  // True while Omarchy dictation is recording for the box.
-  property bool listening: false
+  // The voice chat: running while Gemini Live is connected, and its state
+  // ("connecting", "listening", "thinking", "speaking").
+  readonly property bool live: liveProc.running
+  property string liveState: ""
+  property real micLevel: 0
+  readonly property bool speaking: root.live && root.liveState === "speaking"
 
   // ── open / close ────────────────────────────────────────────────────
   property bool open: false
@@ -81,11 +71,13 @@ Item {
     openTimer.stop()
     leaveTimer.stop()
     root.open = false
+    // The microphone is never left on behind a closed box.
+    root.endLive()
   }
 
   // Stays open while there is text in the box, an answer on its way or a
   // voice exchange going, so a stray pointer never cuts a chat short.
-  readonly property bool busy: answering || speaking || listening || !!(panel.loadedContent && panel.loadedContent.hasText)
+  readonly property bool busy: answering || live || !!(panel.loadedContent && panel.loadedContent.hasText)
 
   Timer {
     id: openTimer
@@ -105,7 +97,7 @@ Item {
     }
   }
 
-  // ── remembered choice, voice preference and recent prompts ──────────
+  // ── remembered voice preference and recent prompts ──────────────────
   FileView {
     id: store
     path: root.storeFile
@@ -114,10 +106,6 @@ Item {
       var data
       try { data = JSON.parse(text()) } catch (e) { return }
       if (!data || typeof data !== "object") return
-      if (data.picked === true && data.agent) {
-        root.chosenId = String(data.agent)
-        root.picked = true
-      }
       if (typeof data.voice === "boolean") root.voice = data.voice
       if (Array.isArray(data.history)) root.history = data.history.filter(function(q) { return typeof q === "string" })
     }
@@ -125,7 +113,6 @@ Item {
 
   function save() {
     var data = { voice: root.voice, history: root.history }
-    if (root.picked) { data.agent = root.chosenId; data.picked = true }
     var json = JSON.stringify(data)
     // Made private (the prompts are yours), and moved into place whole.
     Quickshell.execDetached(["sh", "-c", 'umask 077; mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"', "sh", root.storeFile, json])
@@ -153,54 +140,85 @@ Item {
     else Quickshell.execDetached(["sh", "-c", command])
   }
 
-  // ── asking, and the answer streaming back ───────────────────────────
+  // ── typed questions with voice chat off ────────────────────────────
   Process {
     id: askProc
     stdout: SplitParser {
       onRead: function(line) {
         var next = Model.apply(root.messages, line)
         root.messages = next.messages
-        if (next.speaking !== null) root.speaking = next.speaking
         if (next.done) root.answering = false
       }
     }
     onExited: {
       root.answering = false
-      root.speaking = false
       root.messages = Model.settle(root.messages)
       root.refreshStatus()
     }
   }
 
+  // ── voice chat: Gemini Live ─────────────────────────────────────────
+  Process {
+    id: liveProc
+    stdinEnabled: true
+    stdout: SplitParser {
+      onRead: function(line) {
+        var next = Model.apply(root.messages, line)
+        root.messages = next.messages
+        if (next.state !== null) root.liveState = next.state === "ended" ? "" : next.state
+        if (next.level !== null) root.micLevel = next.level
+      }
+    }
+    onExited: {
+      root.liveState = ""
+      root.micLevel = 0
+      root.messages = Model.settle(root.messages)
+      root.refreshStatus()
+    }
+  }
+
+  function startLive(firstText) {
+    if (liveProc.running) return
+    if (askProc.running) askProc.signal(15)
+    root.liveState = "connecting"
+    liveProc.command = [root.helper].concat(Model.liveCommand(firstText || ""))
+    liveProc.running = true
+  }
+
+  function endLive() {
+    if (liveProc.running) liveProc.write(Model.liveLine({ end: true }))
+  }
+
   function send(text) {
-    var command = Model.command(root.agentId, text, root.voice)
-    if (!command || askProc.running) return
-    root.stopListening()
-    root.history = Model.remember(root.history, text, 20)
+    var question = Model.clean(text)
+    if (!question || askProc.running) return
+    root.history = Model.remember(root.history, question, 20)
     save()
-    root.messages = Model.begin(root.messages, text)
-    root.answering = true
-    root.speaking = false
     if (panel.loadedContent) panel.loadedContent.clear()
+    if (root.voice) {
+      // With voice chat on, a typed message is answered out loud as well.
+      root.messages = Model.say(root.messages, question)
+      if (liveProc.running) liveProc.write(Model.liveLine({ text: question }))
+      else root.startLive(question)
+      return
+    }
+    var command = Model.command(question)
+    root.messages = Model.begin(root.messages, question)
+    root.answering = true
     askProc.command = [root.helper].concat(command)
     askProc.running = true
   }
 
-  // Stops the answer and the voice; what was said so far stays.
+  // Stops the answer; what was said so far stays. In a voice chat Gemini
+  // goes quiet and listens again.
   function stop() {
+    if (liveProc.running) liveProc.write(Model.liveLine({ hush: true }))
     if (askProc.running) askProc.signal(15)
   }
 
-  function pickAgent(id) {
-    if (id === root.agentId) return
-    root.stop()
-    root.chosenId = id
-    root.picked = true
-    save()
-  }
-
   function newChat() {
-    root.stop()
+    root.endLive()
+    if (askProc.running) askProc.signal(15)
     root.messages = []
     Quickshell.execDetached([root.helper, "reset"])
   }
@@ -208,30 +226,15 @@ Item {
   function toggleVoice() {
     root.voice = !root.voice
     save()
-    if (!root.voice) {
-      // The answer keeps coming as text; only the reading stops.
-      root.speaking = false
-      root.stopListening()
-      Quickshell.execDetached([root.helper, "hush"])
+    if (!root.voice) root.endLive()
+  }
+
+  function toggleLive() {
+    if (liveProc.running) root.endLive()
+    else {
+      if (!root.voice) { root.voice = true; save() }
+      root.startLive("")
     }
-  }
-
-  // ── talking back, through Omarchy dictation ─────────────────────────
-  readonly property bool canListen: !root.status || root.status.dictation !== false
-
-  function startListening() {
-    if (root.listening) return
-    // You talk over a silent room, not over the answer.
-    if (root.speaking) Quickshell.execDetached([root.helper, "hush"])
-    root.speaking = false
-    root.listening = true
-    Quickshell.execDetached(["omarchy-dictation", "start"])
-  }
-
-  function stopListening() {
-    if (!root.listening) return
-    root.listening = false
-    Quickshell.execDetached(["omarchy-dictation", "stop"])
   }
 
   // ── on the bar ──────────────────────────────────────────────────────
@@ -254,7 +257,7 @@ Item {
     text: "\u{F0674}"
     active: root.open
     activeColor: Commons.Color.accent
-    tooltipText: root.open ? "" : "Agent\n" + Model.agent(root.agentId).full + (root.voice ? " · Voice chat on" : " · Voice chat off") + "\nRight-click to switch voice chat"
+    tooltipText: root.open ? "" : "Gemini" + (root.voice ? " · Voice chat on" : " · Voice chat off") + "\nRight-click to switch voice chat"
     onPressed: function(button) {
       if (button === Qt.RightButton) {
         root.toggleVoice()
@@ -284,25 +287,24 @@ Item {
         property alias hovered: cardHover.hovered
         ink: Commons.Color.popups.text
         fontName: root.fontName
-        agents: root.agents
-        agentId: root.agentId
         voice: root.voice
         history: root.history
         messages: root.messages
         answering: root.answering
         speaking: root.speaking
-        listening: root.listening
-        canListen: root.canListen
-        agentReady: Model.ready(root.agentId, root.status)
+        live: root.live
+        liveState: root.liveState
+        micLevel: root.micLevel
+        bargeIn: !!(root.status && root.status.barge_in)
+        agentReady: Model.ready(root.status)
         voiceReady: !root.status || !!root.status.voice
 
         onSend: function(text) { root.send(text) }
         onStop: root.stop()
-        onPickAgent: function(id) { root.pickAgent(id) }
         onNewChat: root.newChat()
         onSetup: root.setup()
         onToggleVoice: root.toggleVoice()
-        onListen: function(on) { if (on) root.startListening(); else root.stopListening() }
+        onListen: root.toggleLive()
         onCloseRequested: root.close()
         onActiveFocusChanged: if (activeFocus) card.focusField()
 
