@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""The bar's agent box (modules/OmabarAsk.qml): a chat with Gemini that stays
-in the bar's drop-down. Nothing opens in a browser.
+"""The bar's agent box (modules/OmabarAsk.qml): Gemini Agent in a floating
+webapp window (default, with native access to Gmail, Drive, Calendar, etc.),
+or Gemini Live voice/text chat inside the bar's drop-down.
 
+    omabar-ask send  <url> <class-match> <title> <name> <question> [settle-ms] [width] [height] [voice] [bar-pos]
+    omabar-ask open  <url> <class-match> <title> <name> [width] [height] [voice] [bar-pos]
+    omabar-ask audio <title> <on|off>
     omabar-ask live [-- <first message>]   talk with Gemini Live (voice chat)
     omabar-ask ask -- <question>            a typed question, answered in text
     omabar-ask reset                        forget the conversation
@@ -9,10 +13,17 @@ in the bar's drop-down. Nothing opens in a browser.
     omabar-ask setup                        add the Gemini key, in a terminal
     omabar-ask check                        test the key with Gemini Live and typed chat
 
-Voice chat is Gemini Live: one connection that hears your microphone and
-answers in a natural voice, so there is no separate dictation or text-to-speech
-step. You can talk hands-free while it is on; it pauses itself after a while
-of quiet. `live` reads JSON lines on stdin:
+`send` and `open` launch https://gemini.google.com/agent as a compact
+floating webapp window docked beneath the bar via omarchy-launch-webapp (using
+your existing signed-in browser profile), or reuse the already-open window.
+`send` pastes the prompt safely into the focused agent window while
+preserving your clipboard. `audio` mutes or unmutes matching browser audio
+streams via pactl.
+
+Voice chat (`live`) is Gemini Live: one connection that hears your microphone
+and answers in a natural voice, so there is no separate dictation or
+text-to-speech step. You can talk hands-free while it is on; it pauses itself
+after a while of quiet. `live` reads JSON lines on stdin:
     {"text": "..."}     a typed message, answered aloud
     {"hush": true}      stop the current answer
     {"end": true}       end the voice chat
@@ -25,18 +36,19 @@ and prints one JSON object per line:
     {"t": "level", "v": 0.0-1.0}    microphone level, while listening
     {"t": "error", "text": "...", "setup": true}
 
-`ask` (Voice chat off) prints delta lines, then {"t": "done"} or an error.
+`ask` (Voice chat off in Live mode) prints delta lines, then {"t": "done"} or
+an error.
 
-Needs a free key from aistudio.google.com/apikey. The microphone is read with
-parecord, pw-record or arecord, and the voice played with pacat, pw-play or
-aplay, whichever is installed (PipeWire's are on Omarchy).
+Live mode needs a free key from aistudio.google.com/apikey. The microphone is
+read with parecord, pw-record or arecord, and the voice played with pacat,
+pw-play or aplay, whichever is installed (PipeWire's are on Omarchy).
 
 Keys and choices live in ~/.config/omabar/agent.json (private to you):
     gemini_key, gemini_model (typed chat), live_model, live_voice,
     barge_in (true lets you talk over answers; best with headphones),
     idle_seconds (quiet time before voice chat pauses, default 90),
     mic_command, speaker_command (your own raw 16 kHz in / 24 kHz out commands)
-The conversation is kept in $XDG_RUNTIME_DIR/omabar-ask until you log out.
+The Live conversation is kept in $XDG_RUNTIME_DIR/omabar-ask until you log out.
 """
 import base64
 import datetime
@@ -61,6 +73,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+AGENT_URL = "https://gemini.google.com/agent"
 GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
 LIVE_MODEL = "gemini-3.8-live"
@@ -904,11 +917,368 @@ class LiveChat:
         return code
 
 
+# ── Gemini Agent floating webapp window ───────────────────────────────────
+def _run_cmd(argv, capture=False, data=None):
+    try:
+        return subprocess.run(
+            argv,
+            input=data,
+            stdin=subprocess.DEVNULL if data is None else None,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+def _run_json(argv, fallback):
+    res = _run_cmd(argv, capture=True)
+    if not res or res.returncode != 0:
+        return fallback
+    try:
+        value = json.loads(res.stdout.decode("utf-8", "replace"))
+        return value if isinstance(value, type(fallback)) else fallback
+    except ValueError:
+        return fallback
+
+
+def notify(title, body):
+    if shutil.which("omarchy-notification-send"):
+        _run_cmd(["omarchy-notification-send", "-g", "\U000F0674", title, body])
+    elif shutil.which("notify-send"):
+        _run_cmd(["notify-send", title, body])
+
+
+def apply_audio(title, voice="on"):
+    needle = (title or "").lower()
+    if not needle or not shutil.which("pactl"):
+        return
+    mute = "1" if voice == "off" else "0"
+    res = _run_cmd(["pactl", "list", "sink-inputs"], capture=True)
+    if not res or res.returncode != 0:
+        return
+    current_id = ""
+    for line in res.stdout.decode("utf-8", "replace").splitlines():
+        match = re.match(r"^Sink Input #(\d+)", line)
+        if match:
+            current_id = match.group(1)
+            continue
+        if current_id and "media.name =" in line and needle in line.lower():
+            _run_cmd(["pactl", "set-sink-input-mute", current_id, mute])
+            current_id = ""
+
+
+def _wl_copy(data, mime=None):
+    if not shutil.which("wl-copy"):
+        return False
+    argv = ["wl-copy"]
+    if mime:
+        argv += ["--type", mime]
+    res = _run_cmd(argv, data=data)
+    return bool(res and res.returncode == 0)
+
+
+def _save_clipboard():
+    if not shutil.which("wl-paste"):
+        return None, b""
+    types_res = _run_cmd(["wl-paste", "--list-types"], capture=True)
+    if not types_res or types_res.returncode != 0:
+        return None, b""
+    saved_type = None
+    for line in types_res.stdout.decode("utf-8", "replace").splitlines():
+        candidate = line.strip()
+        if re.match(r"^(text/plain|image/(png|jpeg|webp|gif))", candidate):
+            saved_type = candidate
+            break
+    if not saved_type:
+        return None, b""
+    data_res = _run_cmd(["wl-paste", "--no-newline", "--type", saved_type], capture=True)
+    if not data_res or data_res.returncode != 0:
+        return None, b""
+    return saved_type, data_res.stdout
+
+
+def _leave_on_clipboard(question, name, reason):
+    _wl_copy(question.encode("utf-8"))
+    notify("Prompt copied for %s" % name, "%s Paste it with Ctrl+V." % reason)
+
+
+def _hypr_clients():
+    return _run_json(["hyprctl", "clients", "-j"], [])
+
+
+def _active_window():
+    return _run_json(["hyprctl", "activewindow", "-j"], {})
+
+
+def _active_workspace_id():
+    ws = _run_json(["hyprctl", "activeworkspace", "-j"], {})
+    value = ws.get("id")
+    return "" if value is None else str(value)
+
+
+def _find_agent_window(class_match):
+    needle = (class_match or "").lower()
+    if not needle:
+        return ""
+    for client in _hypr_clients():
+        if not isinstance(client, dict):
+            continue
+        cls = str(client.get("class") or "").lower()
+        initial = str(client.get("initialClass") or "").lower()
+        if needle in cls or needle in initial:
+            return str(client.get("address") or "")
+    return ""
+
+
+def _find_new_titled_window(before_addrs, title):
+    needle = (title or "").lower()
+    if not needle:
+        return ""
+    for client in _hypr_clients():
+        if not isinstance(client, dict):
+            continue
+        addr = str(client.get("address") or "")
+        win_title = str(client.get("title") or "").lower()
+        if addr and addr not in before_addrs and needle in win_title:
+            return addr
+    return ""
+
+
+def _window_state(addr):
+    for client in _hypr_clients():
+        if isinstance(client, dict) and client.get("address") == addr:
+            ws = client.get("workspace") or {}
+            ws_id = ws.get("id")
+            return ("" if ws_id is None else str(ws_id)), bool(client.get("floating"))
+    return "", False
+
+
+def _window_geometry(req_w, req_h, pos):
+    monitors = _run_json(["hyprctl", "monitors", "-j"], [])
+    if not monitors:
+        return None
+    mon = next((m for m in monitors if isinstance(m, dict) and m.get("focused") is True), None)
+    if mon is None:
+        mon = next((m for m in monitors if isinstance(m, dict)), None)
+    if mon is None:
+        return None
+    scale = float(mon.get("scale") or 1)
+    if scale <= 0:
+        scale = 1.0
+    transform = int(mon.get("transform") or 0)
+    raw_w = float(mon.get("width") or 0)
+    raw_h = float(mon.get("height") or 0)
+    if transform in (1, 3, 5, 7):
+        mw = math.floor(raw_h / scale)
+        mh = math.floor(raw_w / scale)
+    else:
+        mw = math.floor(raw_w / scale)
+        mh = math.floor(raw_h / scale)
+    mx = math.floor(float(mon.get("x") or 0))
+    my = math.floor(float(mon.get("y") or 0))
+    reserved = mon.get("reserved") or [0, 0, 0, 0]
+    if not isinstance(reserved, list):
+        reserved = [0, 0, 0, 0]
+    rl = math.floor(float(reserved[0] if len(reserved) > 0 and reserved[0] else 0))
+    rt = math.floor(float(reserved[1] if len(reserved) > 1 and reserved[1] else 0))
+    rr = math.floor(float(reserved[2] if len(reserved) > 2 and reserved[2] else 0))
+    rb = math.floor(float(reserved[3] if len(reserved) > 3 and reserved[3] else 0))
+    w = math.floor(min(req_w, max(mw - rl - rr - 24, 300)))
+    h = math.floor(min(req_h, max(mh - rt - rb - 32, 320)))
+    if pos == "bottom":
+        x = mx + rl + math.floor((mw - rl - rr - w) / 2)
+        y = my + mh - max(rb, 44) - h - 12
+    elif pos == "left":
+        x = mx + max(rl, 44) + 12
+        y = my + math.floor((mh - h) / 2)
+    elif pos == "right":
+        x = mx + mw - max(rr, 44) - w - 12
+        y = my + math.floor((mh - h) / 2)
+    else:
+        x = mx + rl + math.floor((mw - rl - rr - w) / 2)
+        y = my + max(rt, 44) + 12
+    return w, h, x, y
+
+
+def _dock_window(addr, width, height, pos):
+    _run_cmd(["hyprctl", "dispatch", "setfloating", "address:" + addr])
+    geom = _window_geometry(width, height, pos)
+    if geom:
+        w, h, x, y = geom
+        _run_cmd(["hyprctl", "dispatch", "resizewindowpixel", "exact %d %d,address:%s" % (w, h, addr)])
+        _run_cmd(["hyprctl", "dispatch", "movewindowpixel", "exact %d %d,address:%s" % (x, y, addr)])
+    _run_cmd(["hyprctl", "dispatch", "focuswindow", "address:" + addr])
+    _run_cmd(["hyprctl", "dispatch", "alterzorder", "top,address:" + addr])
+
+
+def _target_focused(addr, expected_title):
+    active = _active_window()
+    if addr:
+        now_addr = str(active.get("address") or "")
+        if now_addr:
+            return now_addr == addr
+    now_title = str(active.get("title") or "").lower()
+    return bool(expected_title and expected_title.lower() in now_title)
+
+
+def _int_arg(value, fallback, minimum=0):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = fallback
+    return max(minimum, parsed)
+
+
+def _wait_ticks():
+    return _int_arg(os.environ.get("OMABAR_ASK_WAIT_TICKS"), 100, minimum=1)
+
+
+def _webapp_action(action, url, class_match, title, name, question="",
+                   settle_ms=2500, win_width=460, win_height=640, voice="on", bar_pos="top"):
+    if not url.startswith("https://"):
+        print("omabar-ask %s requires an https:// URL" % action, file=sys.stderr)
+        return 1
+    ticks = _wait_ticks()
+    addr = _find_agent_window(class_match)
+    reused = False
+    webapp = False
+
+    if addr:
+        reused = True
+        webapp = True
+        active_ws = _active_workspace_id()
+        win_ws, win_floating = _window_state(addr)
+        if active_ws and win_ws and win_ws != active_ws:
+            _run_cmd(["hyprctl", "dispatch", "movetoworkspacesilent", "%s,address:%s" % (active_ws, addr)])
+            _dock_window(addr, win_width, win_height, bar_pos)
+        elif not win_floating:
+            _dock_window(addr, win_width, win_height, bar_pos)
+        else:
+            _run_cmd(["hyprctl", "dispatch", "focuswindow", "address:" + addr])
+            _run_cmd(["hyprctl", "dispatch", "alterzorder", "top,address:" + addr])
+    else:
+        before_addrs = {str(c.get("address") or "") for c in _hypr_clients() if isinstance(c, dict) and c.get("address")}
+        launched = False
+        if shutil.which("omarchy-launch-webapp"):
+            res = _run_cmd(["omarchy-launch-webapp", url])
+            if res and res.returncode == 0:
+                webapp = True
+                launched = True
+        if not launched and shutil.which("omarchy-launch-browser"):
+            res = _run_cmd(["omarchy-launch-browser", url])
+            if res and res.returncode == 0:
+                launched = True
+        if not launched:
+            res = _run_cmd(["xdg-open", url])
+            if not res or res.returncode != 0:
+                return 1
+        if webapp:
+            for _ in range(ticks):
+                addr = _find_agent_window(class_match) or _find_new_titled_window(before_addrs, title)
+                if addr:
+                    break
+                time.sleep(0.2)
+            if addr:
+                _dock_window(addr, win_width, win_height, bar_pos)
+
+    apply_audio(title, voice)
+    if action == "open":
+        return 0
+
+    if not shutil.which("wtype"):
+        _leave_on_clipboard(question, name, "wtype isn't installed, so it couldn't be typed in.")
+        return 0
+
+    for _ in range(ticks):
+        if _target_focused(addr, title):
+            break
+        time.sleep(0.2)
+
+    if not _target_focused(addr, title):
+        _leave_on_clipboard(question, name, "%s took too long to open." % name)
+        return 0
+
+    # A freshly launched webapp needs time to load and focus its prompt box;
+    # a reused window is already loaded.
+    if reused:
+        time.sleep(0.15)
+    elif settle_ms > 0:
+        time.sleep(settle_ms / 1000.0)
+
+    if not _target_focused(addr, title):
+        _leave_on_clipboard(question, name, "You switched windows before it could be sent.")
+        return 0
+
+    # Borrow the clipboard for the paste and restore whatever was on it.
+    saved_type, saved_data = _save_clipboard()
+    _wl_copy(question.encode("utf-8"))
+    time.sleep(0.15)
+    if _target_focused(addr, title):
+        _run_cmd(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"])
+        time.sleep(0.35)
+    if _target_focused(addr, title):
+        _run_cmd(["wtype", "-k", "Return"])
+    else:
+        notify("Not sent to %s" % name, "You switched windows, so it was filled in but not sent. Press Enter there to send.")
+
+    time.sleep(0.4)
+    if saved_type:
+        _wl_copy(saved_data, None if saved_type.startswith("text/plain") else saved_type)
+
+    apply_audio(title, voice)
+    return 0
+
+
+def cmd_send(args):
+    if len(args) < 5 or not args[0] or not args[4]:
+        print("Usage: omabar-ask send <url> <class-match> <title> <name> <question> [settle-ms] [width] [height] [voice] [bar-pos]", file=sys.stderr)
+        return 1
+    url, class_match, title, name, question = args[:5]
+    settle_ms = _int_arg(args[5] if len(args) > 5 else 2500, 2500, minimum=0)
+    win_width = _int_arg(args[6] if len(args) > 6 else 460, 460, minimum=340)
+    win_height = _int_arg(args[7] if len(args) > 7 else 640, 640, minimum=360)
+    voice = args[8] if len(args) > 8 and args[8] else "on"
+    bar_pos = args[9] if len(args) > 9 and args[9] else "top"
+    return _webapp_action("send", url, class_match, title, name, question, settle_ms, win_width, win_height, voice, bar_pos)
+
+
+def cmd_open(args):
+    if len(args) < 4 or not args[0]:
+        print("Usage: omabar-ask open <url> <class-match> <title> <name> [width] [height] [voice] [bar-pos]", file=sys.stderr)
+        return 1
+    url, class_match, title, name = args[:4]
+    win_width = _int_arg(args[4] if len(args) > 4 else 460, 460, minimum=340)
+    win_height = _int_arg(args[5] if len(args) > 5 else 640, 640, minimum=360)
+    voice = args[6] if len(args) > 6 and args[6] else "on"
+    bar_pos = args[7] if len(args) > 7 and args[7] else "top"
+    return _webapp_action("open", url, class_match, title, name, "", 0, win_width, win_height, voice, bar_pos)
+
+
+def cmd_audio(args):
+    if not args or not args[0]:
+        print("Usage: omabar-ask audio <title> <on|off>", file=sys.stderr)
+        return 1
+    title = args[0]
+    voice = args[1] if len(args) > 1 and args[1] else "on"
+    apply_audio(title, voice)
+    return 0
+
+
 # ── commands ──────────────────────────────────────────────────────────────
 def status():
     cfg = config()
     mic, speaker = mic_command(cfg), speaker_command(cfg)
     return {
+        "default_mode": "agent",
+        "webapp": {
+            "url": AGENT_URL,
+            "launch_webapp": bool(shutil.which("omarchy-launch-webapp")),
+            "hyprctl": bool(shutil.which("hyprctl")),
+            "wtype": bool(shutil.which("wtype")),
+            "wl_copy": bool(shutil.which("wl-copy")),
+            "pactl": bool(shutil.which("pactl")),
+        },
         "agents": {"gemini": {"ready": bool(gemini_key(cfg)), "via": "key" if gemini_key(cfg) else ""}},
         "voice": "live" if mic and speaker else "",
         "mic": mic[0] if mic else "",
@@ -998,11 +1368,13 @@ def cmd_check():
 
 def cmd_setup():
     cfg = config()
-    print("Omabar agent setup (Gemini)\n")
+    print("Omabar agent setup (optional in-bar Gemini Live mode)\n")
+    print("Gemini Agent (the default) uses your signed-in browser window and needs")
+    print("no API key. This setup is only for the optional in-bar Gemini Live mode.\n")
     if gemini_key(cfg):
         print("A Gemini key is saved.")
     else:
-        print("Gemini needs a free API key. Make one at https://aistudio.google.com/apikey")
+        print("Gemini Live needs a free API key. Make one at https://aistudio.google.com/apikey")
     try:
         key = getpass.getpass("Gemini API key (Enter to %s): " % ("keep the current one" if gemini_key(cfg) else "skip")).strip()
     except EOFError:
@@ -1023,7 +1395,7 @@ def cmd_setup():
     print("\nOn laptop speakers the microphone pauses while Gemini talks, so it doesn't")
     print("hear itself. With headphones you can talk over it: set \"barge_in\": true in")
     print(config_file())
-    print("\nDone. Open the sparkle on the bar, press the microphone and start talking.")
+    print("\nDone. Open the sparkle on the bar, switch to Live, press the microphone and start talking.")
     return 0
 
 
@@ -1032,6 +1404,12 @@ def main(argv):
         print(__doc__.strip())
         return 0 if argv else 1
     action, rest = argv[0], argv[1:]
+    if action == "send":
+        return cmd_send(rest)
+    if action == "open":
+        return cmd_open(rest)
+    if action == "audio":
+        return cmd_audio(rest)
     if action == "live":
         return cmd_live(rest)
     if action == "ask":
@@ -1047,7 +1425,7 @@ def main(argv):
         return cmd_check()
     if action in ("hush", "speak"):
         return 0   # from the old voice chain; nothing to do now
-    print("Usage: omabar-ask <live|ask|reset|status|setup|check> ...", file=sys.stderr)
+    print("Usage: omabar-ask <send|open|audio|live|ask|reset|status|setup|check> ...", file=sys.stderr)
     return 1
 
 

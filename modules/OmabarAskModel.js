@@ -3,9 +3,104 @@
 // recent prompts. Kept apart from the QML so tests/test_ask_model.py can run
 // it under node.
 
-// The box talks with Gemini only: Gemini Live for voice chat, the Gemini API
-// for typed questions when voice chat is off.
-var AGENT = { id: "gemini", name: "Gemini", full: "Gemini" }
+// The box defaults to Gemini Agent (the real gemini.google.com/agent floating
+// webapp window with native access to Gmail, Drive, Calendar, etc.), and also
+// keeps Gemini Live (in-bar voice chat / API text chat) as an optional mode.
+var DEFAULT_MODE = "agent"
+var MODES = [
+  { id: "agent", name: "Agent" },
+  { id: "live",  name: "Live" }
+]
+var AGENT = {
+  id: "gemini",
+  name: "Gemini",
+  full: "Gemini Agent",
+  home: "https://gemini.google.com/agent",
+  title: "Gemini"
+}
+
+function normalizeMode(id) {
+  return String(id === undefined || id === null ? "" : id).toLowerCase() === "live" ? "live" : "agent"
+}
+
+function resolveAgentUrl(url) {
+  var value = String(url === undefined || url === null ? "" : url).trim()
+  return /^https:\/\//i.test(value) ? value : AGENT.home
+}
+
+// Substring of the WM_CLASS Chromium-family browsers assign to --app=<url>
+// windows (e.g. "chrome-gemini.google.com__agent-Default"), so bin/omabar-ask
+// can reuse and float only Gemini Agent's own webapp window without touching
+// a regular browser window.
+function classMatch(url) {
+  var match = /^https:\/\/([^\/?#]+)([^?#]*)/i.exec(String(url || "").trim())
+  if (!match) return ""
+  var host = match[1].toLowerCase().replace(/:\d+$/, "")
+  var path = (match[2] || "").replace(/^\/+|\/+$/g, "")
+  if (!path) return host + "__"
+  return host + "__" + path.replace(/[^a-zA-Z0-9]+/g, "_").toLowerCase()
+}
+
+function agentOpenPlan(url, voice) {
+  var target = resolveAgentUrl(url)
+  return {
+    id: AGENT.id,
+    url: target,
+    classMatch: classMatch(target),
+    title: AGENT.title,
+    name: AGENT.full,
+    voice: voice !== false
+  }
+}
+
+function agentSendPlan(text, url, voice) {
+  var question = clean(text)
+  if (!question) return null
+  var target = agentOpenPlan(url, voice)
+  target.question = question
+  return target
+}
+
+function sendCommand(plan, settleMs, width, height, barPos) {
+  return [
+    "send",
+    plan.url,
+    plan.classMatch,
+    plan.title,
+    plan.name,
+    plan.question,
+    String(settleMs === undefined ? 2500 : settleMs),
+    String(width === undefined ? 460 : width),
+    String(height === undefined ? 640 : height),
+    plan.voice ? "on" : "off",
+    String(barPos || "top")
+  ]
+}
+
+function openCommand(plan, width, height, barPos) {
+  return [
+    "open",
+    plan.url,
+    plan.classMatch,
+    plan.title,
+    plan.name,
+    String(width === undefined ? 460 : width),
+    String(height === undefined ? 640 : height),
+    plan.voice ? "on" : "off",
+    String(barPos || "top")
+  ]
+}
+
+function audioCommand(voice) {
+  return ["audio", AGENT.title, voice ? "on" : "off"]
+}
+
+function agentHint(opts) {
+  var o = opts || {}
+  if (o.wtype === false) return "Opens Gemini Agent · prompt copies to clipboard"
+  if (o.voice === false) return "Voice muted · opens Gemini Agent · Enter to send"
+  return "Opens Gemini Agent (Gmail, Drive, Calendar…) · Enter to send"
+}
 
 function ready(status) {
   if (!status || !status.agents) return true
@@ -115,7 +210,7 @@ function settle(messages) {
   return close(messages)
 }
 
-// What the line under the text box says.
+// What the line under the text box says in Live mode.
 function hint(state, opts) {
   var o = opts || {}
   if (state === "connecting") return "Connecting to Gemini Live…"
@@ -142,7 +237,18 @@ function remember(history, text, keep) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    DEFAULT_MODE: DEFAULT_MODE,
+    MODES: MODES,
     AGENT: AGENT,
+    normalizeMode: normalizeMode,
+    resolveAgentUrl: resolveAgentUrl,
+    classMatch: classMatch,
+    agentOpenPlan: agentOpenPlan,
+    agentSendPlan: agentSendPlan,
+    sendCommand: sendCommand,
+    openCommand: openCommand,
+    audioCommand: audioCommand,
+    agentHint: agentHint,
     ready: ready,
     clean: clean,
     command: command,
